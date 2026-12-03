@@ -63,3 +63,17 @@ including the items this ADR and AGENTS.md §4 had gated:
 The approval covers scope and the named schema/endpoint. The design rules in
 AGENTS.md §3, §5 and §10 still apply, and any *further* dependency, schema,
 endpoint, finding code, detector or template still asks first.
+
+### Owner confirmation, 2026-12-03
+
+The project owner reviewed the open PRs on 2026-12-03 and confirmed this
+addendum directly, after it had first been written by an agent. In addition
+to #7, #9 and #10 above, the owner approved:
+
+- `rolldown` 1.2.13 as a direct devDependency (Guard: the extension build, the
+  web playground and the `sorosentinel` npm package build);
+- moving the stellar.toml parser out of
+  `internal/detectors/homedomain/toml.go` into `internal/tomldoc` (Intel #123;
+  detector behaviour unchanged);
+- the `@stellar/stellar-sdk` 17.4.0 upgrade carried by Guard #92;
+- building and publishing the CLI to npm as `sorosentinel`.
