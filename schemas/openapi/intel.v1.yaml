@@ -57,6 +57,34 @@ paths:
                   results:
                     type: array
                     items: { $ref: '../jsonschema/EntitySignal.json' }
+  /v1/allowances/{account}:
+    get:
+      operationId: getAllowances
+      description: >
+        Live SEP-41 allowances for one account, projected from approve events.
+        A zero amount is a revocation and is not listed. Null ledger coverage
+        fields mean the projection has not run; callers must report that, never
+        "no allowances exist". Additive to v1 (BUILD_PLAN #9).
+      parameters:
+        - name: account
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^[GMC][A-Z2-7]{55}$'
+        - name: network
+          in: query
+          required: false
+          description: Defaults to public when omitted.
+          schema: { $ref: '../jsonschema/common.json#/$defs/network' }
+      responses:
+        '200':
+          description: Allowances and the projection's coverage window.
+          content:
+            application/json:
+              schema: { $ref: '../jsonschema/Allowances.json' }
+        '400':
+          description: Unknown network or malformed account.
   /v1/snapshots/latest:
     get:
       operationId: getLatestSnapshot

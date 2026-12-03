@@ -32,6 +32,8 @@ type Store interface {
 	LookupEntities(ctx context.Context, keys []store.LookupKey) ([]store.LookupResult, error)
 	// Snapshot returns the recorded row for version, or the latest when version is 0.
 	Snapshot(ctx context.Context, network entity.Network, version uint64) (store.SnapshotRecord, error)
+	// Allowances returns the SEP-41 allowance projection for one account.
+	Allowances(ctx context.Context, network entity.Network, owner string) (store.AllowancePage, error)
 }
 
 var _ Store = (*store.Postgres)(nil)
@@ -104,6 +106,7 @@ func New(cfg Config) (*Server, error) {
 	// Methods are checked in the handlers so 404 and 405 are JSON too.
 	s.mux.HandleFunc("/v1/entities/{type}/{id}", s.only(http.MethodGet, s.getEntity))
 	s.mux.HandleFunc("/v1/entities:batchGet", s.only(http.MethodPost, s.batchGet))
+	s.mux.HandleFunc("/v1/allowances/{account}", s.only(http.MethodGet, s.getAllowances))
 	s.mux.HandleFunc("/v1/snapshots/latest", s.only(http.MethodGet, s.getLatestSnapshot))
 	s.mux.HandleFunc("/v1/snapshots/{version}", s.only(http.MethodGet, s.getSnapshot))
 	s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {

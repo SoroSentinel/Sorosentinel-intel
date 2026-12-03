@@ -47,3 +47,19 @@ The owner then approved the Phase 2 and Phase 3 scope.
 - Non-English text, numeric weight×trust×decay scoring, Redis and the other
   infrastructure items in AGENTS.md §4 are not PRD phase requirements and are
   not approved by this ADR.
+
+## Addendum 2026-12-03: BUILD_PLAN items 3–10 approved for implementation
+
+On 2026-12-03 the project owner approved implementing BUILD_PLAN_3-10 items,
+including the items this ADR and AGENTS.md §4 had gated:
+
+- **#7** Scan as a GitHub Action with SARIF output (Repo Guard stays parked
+  under ADR 0003; #7 is the Scan repo's action).
+- **#9** the allowance schema and endpoint: migration `0002_allowances`,
+  table `allowance`/`allowance_coverage`, and `GET /v1/allowances/{account}`
+  (additive, `sorosentinel.allowances/1`).
+- **#10** the Guard browser extension (companion inspector, Manifest V3).
+
+The approval covers scope and the named schema/endpoint. The design rules in
+AGENTS.md §3, §5 and §10 still apply, and any *further* dependency, schema,
+endpoint, finding code, detector or template still asks first.

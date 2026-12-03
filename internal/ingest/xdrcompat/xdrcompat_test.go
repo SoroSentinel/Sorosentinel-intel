@@ -48,6 +48,98 @@ func TestDecodeExtractsAssetsAndHomeDomains(t *testing.T) {
 	}
 }
 
+func TestDecodeExtractsApprovals(t *testing.T) {
+	// Ledger 100: a vec-form approve, a map-form approve with extra topics,
+	// a muxed spender, a zero-amount revocation, and two non-allowance
+	// approvals (contract spender, wrong topic name) that are skipped.
+	l := xdrtest.Ledger{Seq: 100, Prev: xdrtest.Hash(99), Events: [][]xdr.ContractEvent{
+		{xdrtest.Approve{Token: 1, Owner: xdrtest.AccountAddress(2), Spender: xdrtest.AccountAddress(3),
+			Amount: xdrtest.I128(1, 0), Expiration: xdrtest.U32(500)}.Event()},
+		{xdrtest.Approve{Token: 4, Owner: xdrtest.AccountAddress(5), Spender: xdrtest.MuxedScAddress(6, 42),
+			Amount: xdrtest.SmallI128(1_000_000), Expiration: xdrtest.U32(0), AsMap: true}.
+			Event(xdrtest.Symbol("extra"))},
+		{xdrtest.Approve{Token: 7, Owner: xdrtest.AccountAddress(8), Spender: xdrtest.AccountAddress(9),
+			Amount: xdrtest.SmallI128(0), Expiration: xdrtest.U32(0)}.Event()},
+		{
+			// Contract spender: not an account allowance.
+			xdrtest.Event(10, []xdr.ScVal{xdrtest.Symbol("approve"), xdrtest.AccountAddress(11), xdrtest.ContractAddress(12)},
+				xdrtest.Vec(xdrtest.SmallI128(5), xdrtest.U32(1))),
+			// Different topic name.
+			xdrtest.Event(13, []xdr.ScVal{xdrtest.Symbol("transfer"), xdrtest.AccountAddress(14), xdrtest.AccountAddress(15)},
+				xdrtest.Vec(xdrtest.SmallI128(5), xdrtest.U32(1))),
+		},
+	}}
+	got, err := xdrcompat.Decode(l.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []xdrcompat.Approval{
+		{Token: xdrtest.Contract(1), Owner: xdrtest.Address(2), Spender: xdrtest.Address(3),
+			Amount: "18446744073709551616", ExpirationLedger: 500},
+		{Token: xdrtest.Contract(4), Owner: xdrtest.Address(5), Spender: xdrtest.Address(6),
+			Amount: "1000000", ExpirationLedger: 0},
+		{Token: xdrtest.Contract(7), Owner: xdrtest.Address(8), Spender: xdrtest.Address(9),
+			Amount: "0", ExpirationLedger: 0},
+	}
+	if !reflect.DeepEqual(got.Facts.Approvals, want) {
+		t.Errorf("approvals =\n%+v\nwant\n%+v", got.Facts.Approvals, want)
+	}
+}
+
+func TestDecodeExtractsApprovalsV3(t *testing.T) {
+	l := xdrtest.Ledger{Seq: 101, Prev: xdrtest.Hash(100), Events: [][]xdr.ContractEvent{
+		{xdrtest.Approve{Token: 1, Owner: xdrtest.AccountAddress(2), Spender: xdrtest.AccountAddress(3),
+			Amount: xdrtest.SmallI128(7), Expiration: xdrtest.U32(9)}.Event()},
+	}}
+	got, err := xdrcompat.Decode(l.BytesV3())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []xdrcompat.Approval{{Token: xdrtest.Contract(1), Owner: xdrtest.Address(2),
+		Spender: xdrtest.Address(3), Amount: "7", ExpirationLedger: 9}}
+	if !reflect.DeepEqual(got.Facts.Approvals, want) {
+		t.Errorf("approvals = %+v", got.Facts.Approvals)
+	}
+}
+
+func TestDecodeSkipsNonAllowanceApprovals(t *testing.T) {
+	topics := []xdr.ScVal{xdrtest.Symbol("approve"), xdrtest.AccountAddress(2), xdrtest.AccountAddress(3)}
+	cases := []struct {
+		name  string
+		event xdr.ContractEvent
+	}{
+		{"contract owner", xdrtest.Approve{Token: 1, Owner: xdrtest.ContractAddress(2),
+			Spender: xdrtest.AccountAddress(3), Amount: xdrtest.SmallI128(5), Expiration: xdrtest.U32(500)}.Event()},
+		{"two topics only", xdrtest.Event(1, topics[:2], xdrtest.SmallI128(5))},
+		{"detail topic is not a symbol", xdrtest.Event(1,
+			[]xdr.ScVal{xdrtest.SmallI128(1), xdrtest.AccountAddress(2), xdrtest.AccountAddress(3)},
+			xdrtest.Vec(xdrtest.SmallI128(5), xdrtest.U32(1)))},
+		{"vec with one element", xdrtest.Event(1, topics, xdrtest.Vec(xdrtest.SmallI128(5)))},
+		{"vec with wrong element types", xdrtest.Event(1, topics,
+			xdrtest.Vec(xdrtest.U32(1), xdrtest.SmallI128(5)))},
+		{"map missing expiration", xdrtest.Event(1, topics,
+			xdrtest.MapVal([]string{"amount"}, []xdr.ScVal{xdrtest.SmallI128(5)}))},
+		{"map with non-symbol key", xdrtest.Event(1, topics, xdrtest.RawMap(
+			xdr.ScMapEntry{Key: xdrtest.SmallI128(1), Val: xdrtest.SmallI128(5)}))},
+		{"negative amount", xdrtest.Approve{Token: 1, Owner: xdrtest.AccountAddress(2),
+			Spender: xdrtest.AccountAddress(3), Amount: xdrtest.I128(-1, 0), Expiration: xdrtest.U32(1)}.Event()},
+		{"system event", xdr.ContractEvent{Type: xdr.ContractEventTypeSystem,
+			Body: xdr.ContractEventBody{V: 0, V0: &xdr.ContractEventV0{Data: xdrtest.Void()}}}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			l := xdrtest.Ledger{Seq: 100, Prev: xdrtest.Hash(99), Events: [][]xdr.ContractEvent{{c.event}}}
+			got, err := xdrcompat.Decode(l.Bytes())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got.Facts.Approvals) != 0 {
+				t.Fatalf("approvals = %+v", got.Facts.Approvals)
+			}
+		})
+	}
+}
+
 func TestDecodeHalts(t *testing.T) {
 	good := xdrtest.Ledger{Seq: 7, Prev: xdrtest.Hash(6)}.Bytes()
 
@@ -69,6 +161,9 @@ func TestDecodeHalts(t *testing.T) {
 		{"unknown LedgerCloseMeta version", unknownMeta, xdrcompat.ErrUnknownXDR},
 		{"unknown TransactionMeta version", unknownTxMetaBytes, xdrcompat.ErrUnknownXDR},
 		{"protocol 31", xdrtest.Ledger{Seq: 7, Protocol: 31}.Bytes(), xdrcompat.ErrUnsupportedProtocol},
+		{"contract event without contract id", xdrtest.Ledger{Seq: 7, Events: [][]xdr.ContractEvent{{
+			{Type: xdr.ContractEventTypeContract, Body: xdr.ContractEventBody{V: 0, V0: &xdr.ContractEventV0{Data: xdrtest.Void()}}}}}}.Bytes(),
+			xdrcompat.ErrInvalidData},
 		{"asset code with embedded NUL", xdrtest.Ledger{Seq: 7, Ops: []xdr.LedgerEntryChanges{
 			{xdrtest.Created(xdrtest.Trustline(1, "U\x00SD", 3))}}}.Bytes(), xdrcompat.ErrInvalidData},
 		{"asset code with non-alphanumeric", xdrtest.Ledger{Seq: 7, Ops: []xdr.LedgerEntryChanges{

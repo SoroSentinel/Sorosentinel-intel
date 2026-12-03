@@ -68,8 +68,17 @@ var (
 type fakeStore struct {
 	results   map[string]store.LookupResult
 	snapshots map[string]store.SnapshotRecord // "network|version"; version 0 = latest
+	allowance map[string]store.AllowancePage  // "network|account"
 	err       error
 	asked     []store.LookupKey
+}
+
+func (f *fakeStore) Allowances(ctx context.Context, n entity.Network, owner string) (store.AllowancePage, error) {
+	if f.err != nil {
+		return store.AllowancePage{}, f.err
+	}
+	f.asked = append(f.asked, store.LookupKey{Network: n, Type: entity.Account, Key: owner})
+	return f.allowance[string(n)+"|"+owner], nil
 }
 
 func (f *fakeStore) LookupEntities(ctx context.Context, keys []store.LookupKey) ([]store.LookupResult, error) {

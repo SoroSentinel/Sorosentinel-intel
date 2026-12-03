@@ -57,6 +57,10 @@ type Store interface {
 	HasEvidence(ctx context.Context, q store.EvidenceQuery) (bool, error)
 	AssetsByIssuer(ctx context.Context, network entity.Network, issuer string) ([]string, error)
 	Recompute(ctx context.Context, entityID int64, asOf time.Time, rs verdict.Ruleset) (verdict.Verdict, bool, error)
+	// ProjectAllowances applies one ledger's SEP-41 approve events and advances
+	// the projection's coverage. It is called for every ledger, with no rows
+	// when the ledger carried no approvals.
+	ProjectAllowances(ctx context.Context, network entity.Network, ledgerSeq uint32, rows []store.Allowance) error
 }
 
 // Domains looks up an account's current home_domain (RPC getLedgerEntries).
@@ -202,6 +206,18 @@ func (p *Pipeline) Ledger(ctx context.Context, f ingest.LedgerFacts) error {
 				return err
 			}
 		}
+	}
+
+	// The allowance projection advances its coverage for every ledger, with
+	// rows only when the ledger emitted SEP-41 approve events. A projection
+	// error halts ingestion like any other store failure.
+	rows := make([]store.Allowance, len(f.Facts.Approvals))
+	for i, a := range f.Facts.Approvals {
+		rows[i] = store.Allowance{Owner: a.Owner, Token: a.Token, Spender: a.Spender,
+			Amount: a.Amount, ExpirationLedger: a.ExpirationLedger}
+	}
+	if err := p.st.ProjectAllowances(ctx, f.Network, f.Sequence, rows); err != nil {
+		return fmt.Errorf("pipeline: allowance projection: %w", err)
 	}
 
 	if len(r.touched) > 0 {
