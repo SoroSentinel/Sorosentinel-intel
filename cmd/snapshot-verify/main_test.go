@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"os"
@@ -71,7 +72,14 @@ func TestRunVerified(t *testing.T) {
 
 func TestRunTamperedSignature(t *testing.T) {
 	s, pub := buildSigned(t)
-	s.Signature = flipBase64(s.Signature)
+	// Flip a raw signature byte: changing the last base64 character can touch
+	// only padding bits, which decodes to the same signature.
+	sig, err := base64.StdEncoding.DecodeString(s.Signature)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig[0] ^= 0x01
+	s.Signature = base64.StdEncoding.EncodeToString(sig)
 	path := writeSnapshot(t, s)
 
 	var stdout, stderr bytes.Buffer
@@ -129,19 +137,4 @@ func TestRunUsage(t *testing.T) {
 	if code := run(nil, &stdout, &stderr); code != 2 {
 		t.Fatalf("exit %d, want 2", code)
 	}
-}
-
-func flipBase64(s string) string {
-	b := []byte(s)
-	for i := len(b) - 1; i >= 0; i-- {
-		switch {
-		case b[i] == 'A':
-			b[i] = 'B'
-			return string(b)
-		case b[i] == 'B':
-			b[i] = 'C'
-			return string(b)
-		}
-	}
-	return s
 }
