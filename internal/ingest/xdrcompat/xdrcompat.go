@@ -11,6 +11,8 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/stellar/go-stellar-sdk/amount"
+	"github.com/stellar/go-stellar-sdk/strkey"
 	"github.com/stellar/go-stellar-sdk/xdr"
 
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/entity"
@@ -53,6 +55,24 @@ type Facts struct {
 	// HomeDomains lists accounts whose home_domain was set or changed, with
 	// the final value in this ledger (empty means cleared).
 	HomeDomains []HomeDomain
+	// Approvals lists SEP-41 `approve` events in the order the ledger emitted
+	// them. The last event for one (owner, token, spender) wins; the projection
+	// keeps amount 0 so a revocation's history is not lost.
+	Approvals []Approval
+}
+
+// Approval is one SEP-41 approve event (SEP-0041 §Events, verified against the
+// spec text on 2026-12-03): topics ["approve", from: Address, spender: Address]
+// and data either a Vec [amount: i128, live_until_ledger: u32] or a Map with
+// amount/live_until_ledger keys. Owner and Spender are normalized G... accounts
+// (a muxed M... address is reduced to its G... account); approvals whose owner
+// or spender is a contract address are not account allowances and are skipped.
+type Approval struct {
+	Token            string // C... contract strkey that emitted the event
+	Owner            string // G... account strkey
+	Spender          string // G... account strkey
+	Amount           string // exact i128 base units as a decimal string
+	ExpirationLedger uint32 // 0 means no expiration in SEP-41
 }
 
 // Asset is a classic credit asset. Code is ASCII alphanumeric, 1-12 chars.
@@ -209,6 +229,7 @@ type extractor struct {
 	seenAsset  map[Asset]bool
 	domains    map[string]string
 	domainSeen []string // accounts in first-seen order
+	approvals  []Approval
 }
 
 func newExtractor() *extractor {
@@ -216,72 +237,255 @@ func newExtractor() *extractor {
 }
 
 func (x *extractor) facts() Facts {
-	f := Facts{Assets: x.assets}
+	f := Facts{Assets: x.assets, Approvals: x.approvals}
 	for _, a := range x.domainSeen {
 		f.HomeDomains = append(f.HomeDomains, HomeDomain{Account: a, Domain: x.domains[a]})
 	}
 	return f
 }
 
-// ledger walks every LedgerEntryChanges list in the meta. Fee and upgrade
-// changes cannot touch trustlines or home domains today, but walking them
-// keeps the walk exhaustive if that ever changes.
+// ledger walks every LedgerEntryChanges list in the meta and then the contract
+// events. Fee and upgrade changes cannot touch trustlines or home domains
+// today, but walking them keeps the walk exhaustive if that ever changes.
 func (x *extractor) ledger(meta xdr.LedgerCloseMeta) error {
-	lists, err := changeLists(meta)
+	parts, err := splitMeta(meta)
 	if err != nil {
 		return err
 	}
-	for _, l := range lists {
+	for _, l := range parts.changes {
 		if err := x.changes(l); err != nil {
 			return err
 		}
 	}
+	for _, tm := range parts.txMetas {
+		events, err := txContractEvents(tm)
+		if err != nil {
+			return err
+		}
+		for _, ev := range events {
+			a, ok, err := approveEvent(ev)
+			if err != nil {
+				return err
+			}
+			if ok {
+				x.approvals = append(x.approvals, a)
+			}
+		}
+	}
 	return nil
+}
+
+// ledgerParts is one meta split into every change list the extractor walks, in
+// apply order, and the transaction metas that carry contract events.
+type ledgerParts struct {
+	changes []xdr.LedgerEntryChanges
+	txMetas []xdr.TransactionMeta
+}
+
+func splitMeta(meta xdr.LedgerCloseMeta) (ledgerParts, error) {
+	var p ledgerParts
+	var upgrades []xdr.UpgradeEntryMeta
+	switch meta.V {
+	case 0:
+		v := meta.MustV0()
+		for _, t := range v.TxProcessing {
+			p.changes = append(p.changes, t.FeeProcessing)
+			p.txMetas = append(p.txMetas, t.TxApplyProcessing)
+		}
+		upgrades = v.UpgradesProcessing
+	case 1:
+		v := meta.MustV1()
+		for _, t := range v.TxProcessing {
+			p.changes = append(p.changes, t.FeeProcessing)
+			p.txMetas = append(p.txMetas, t.TxApplyProcessing)
+		}
+		upgrades = v.UpgradesProcessing
+	case 2:
+		v := meta.MustV2()
+		for _, t := range v.TxProcessing {
+			p.changes = append(p.changes, t.FeeProcessing, t.PostTxApplyFeeProcessing)
+			p.txMetas = append(p.txMetas, t.TxApplyProcessing)
+		}
+		upgrades = v.UpgradesProcessing
+	default:
+		return p, fmt.Errorf("%w: LedgerCloseMeta v%d", ErrUnknownXDR, meta.V)
+	}
+	for _, tm := range p.txMetas {
+		l, err := txChanges(tm)
+		if err != nil {
+			return p, err
+		}
+		p.changes = append(p.changes, l...)
+	}
+	for _, u := range upgrades {
+		p.changes = append(p.changes, u.Changes)
+	}
+	return p, nil
 }
 
 // changeLists returns every LedgerEntryChanges list in one meta, in the order
 // the ledger applied them: fee processing, transaction apply (each version's
 // own layout), post-transaction fee, then upgrades.
 func changeLists(meta xdr.LedgerCloseMeta) ([]xdr.LedgerEntryChanges, error) {
-	var lists []xdr.LedgerEntryChanges
-	var txMetas []xdr.TransactionMeta
-	var upgrades []xdr.UpgradeEntryMeta
-	switch meta.V {
-	case 0:
-		v := meta.MustV0()
-		for _, t := range v.TxProcessing {
-			lists = append(lists, t.FeeProcessing)
-			txMetas = append(txMetas, t.TxApplyProcessing)
+	p, err := splitMeta(meta)
+	if err != nil {
+		return nil, err
+	}
+	return p.changes, nil
+}
+
+// txContractEvents returns the contract events a transaction's operations
+// emitted, in operation order. TransactionMeta versions before Soroban (0-2)
+// carry none. For V4 the transaction-level Events list is deliberately not
+// walked: those are fee/refund stages, not operation events.
+func txContractEvents(tm xdr.TransactionMeta) ([]xdr.ContractEvent, error) {
+	switch tm.V {
+	case 0, 1, 2:
+		return nil, nil
+	case 3:
+		meta := tm.MustV3().SorobanMeta
+		if meta == nil {
+			return nil, nil
 		}
-		upgrades = v.UpgradesProcessing
-	case 1:
-		v := meta.MustV1()
-		for _, t := range v.TxProcessing {
-			lists = append(lists, t.FeeProcessing)
-			txMetas = append(txMetas, t.TxApplyProcessing)
+		return meta.Events, nil
+	case 4:
+		var out []xdr.ContractEvent
+		for _, op := range tm.MustV4().Operations {
+			out = append(out, op.Events...)
 		}
-		upgrades = v.UpgradesProcessing
-	case 2:
-		v := meta.MustV2()
-		for _, t := range v.TxProcessing {
-			lists = append(lists, t.FeeProcessing, t.PostTxApplyFeeProcessing)
-			txMetas = append(txMetas, t.TxApplyProcessing)
-		}
-		upgrades = v.UpgradesProcessing
+		return out, nil
 	default:
-		return nil, fmt.Errorf("%w: LedgerCloseMeta v%d", ErrUnknownXDR, meta.V)
+		return nil, fmt.Errorf("%w: TransactionMeta v%d", ErrUnknownXDR, tm.V)
 	}
-	for _, tm := range txMetas {
-		l, err := txChanges(tm)
+}
+
+// approveEvent decodes one contract event as a SEP-41 approve event.
+// ok=false means the event is not an account allowance (a different topic, a
+// contract owner/spender, a non-SEP-41 encoding, or a negative amount): token
+// contracts emit arbitrary events, so that is not an XDR error. An event shape
+// this package cannot interpret at all (unknown type or body version, contract
+// event without a contract id) halts ingestion instead of being skipped.
+func approveEvent(ev xdr.ContractEvent) (Approval, bool, error) {
+	switch ev.Type {
+	case xdr.ContractEventTypeSystem, xdr.ContractEventTypeDiagnostic:
+		return Approval{}, false, nil
+	case xdr.ContractEventTypeContract:
+	default:
+		return Approval{}, false, fmt.Errorf("%w: ContractEventType %d", ErrUnknownXDR, ev.Type)
+	}
+	if ev.ContractId == nil {
+		return Approval{}, false, fmt.Errorf("%w: contract event without a contract id", ErrInvalidData)
+	}
+	if ev.Body.V != 0 {
+		return Approval{}, false, fmt.Errorf("%w: ContractEventBody v%d", ErrUnknownXDR, ev.Body.V)
+	}
+	body := ev.Body.MustV0()
+	if len(body.Topics) < 3 {
+		return Approval{}, false, nil
+	}
+	name, ok := body.Topics[0].GetSym()
+	if !ok || string(name) != "approve" {
+		return Approval{}, false, nil
+	}
+	owner, ok, err := accountAddress(body.Topics[1])
+	if err != nil {
+		return Approval{}, false, err
+	}
+	if !ok {
+		return Approval{}, false, nil
+	}
+	spender, ok, err := accountAddress(body.Topics[2])
+	if err != nil {
+		return Approval{}, false, err
+	}
+	if !ok {
+		return Approval{}, false, nil
+	}
+	amt, expiration, ok := approveData(body.Data)
+	if !ok {
+		return Approval{}, false, nil
+	}
+	if int64(amt.Hi) < 0 {
+		// An allowance cannot be negative; do not project a value the spec
+		// does not define.
+		return Approval{}, false, nil
+	}
+	token, err := strkey.Encode(strkey.VersionByteContract, ev.ContractId[:])
+	if err != nil {
+		return Approval{}, false, fmt.Errorf("%w: contract id: %v", ErrInvalidData, err)
+	}
+	return Approval{
+		Token: token, Owner: owner, Spender: spender,
+		Amount: amount.String128Raw(amt), ExpirationLedger: uint32(expiration),
+	}, true, nil
+}
+
+// accountAddress returns the G... account for an account or muxed-account
+// ScAddress, ok=false for any other address type (contract, pool, ...).
+func accountAddress(v xdr.ScVal) (string, bool, error) {
+	addr, ok := v.GetAddress()
+	if !ok {
+		return "", false, nil
+	}
+	switch addr.Type {
+	case xdr.ScAddressTypeScAddressTypeAccount, xdr.ScAddressTypeScAddressTypeMuxedAccount:
+	default:
+		return "", false, nil
+	}
+	s, err := addr.String()
+	if err != nil {
+		return "", false, fmt.Errorf("%w: address: %v", ErrInvalidData, err)
+	}
+	if len(s) > 0 && s[0] == 'M' {
+		m, err := strkey.DecodeMuxedAccount(s)
 		if err != nil {
-			return nil, err
+			return "", false, fmt.Errorf("%w: muxed address: %v", ErrInvalidData, err)
 		}
-		lists = append(lists, l...)
+		account, err := m.AccountID()
+		if err != nil {
+			return "", false, fmt.Errorf("%w: muxed address: %v", ErrInvalidData, err)
+		}
+		s = account
 	}
-	for _, u := range upgrades {
-		lists = append(lists, u.Changes)
+	if _, err := entity.NormalizeKey(entity.Account, s); err != nil {
+		return "", false, fmt.Errorf("%w: owner/spender: %v", ErrInvalidData, err)
 	}
-	return lists, nil
+	return s, true, nil
+}
+
+// approveData reads the SEP-41 approve payload in either the Vec
+// [amount, live_until_ledger] or the Map {amount, live_until_ledger} form.
+func approveData(data xdr.ScVal) (xdr.Int128Parts, xdr.Uint32, bool) {
+	var amt xdr.Int128Parts
+	var expiration xdr.Uint32
+	if vec, ok := data.GetVec(); ok && vec != nil {
+		if len(*vec) != 2 {
+			return amt, expiration, false
+		}
+		a, okA := (*vec)[0].GetI128()
+		e, okE := (*vec)[1].GetU32()
+		if !okA || !okE {
+			return amt, expiration, false
+		}
+		return a, e, true
+	}
+	if m, ok := data.GetMap(); ok && m != nil {
+		var gotAmount, gotExpiration bool
+		for _, entry := range *m {
+			key, ok := entry.Key.GetSym()
+			if !ok {
+				continue
+			}
+			switch string(key) {
+			case "amount":
+				amt, gotAmount = entry.Val.GetI128()
+			case "live_until_ledger":
+				expiration, gotExpiration = entry.Val.GetU32()
+			}
+		}
+		return amt, expiration, gotAmount && gotExpiration
+	}
+	return amt, expiration, false
 }
 
 func txChanges(tm xdr.TransactionMeta) ([]xdr.LedgerEntryChanges, error) {

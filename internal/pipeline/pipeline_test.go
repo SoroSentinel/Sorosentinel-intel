@@ -300,3 +300,45 @@ func TestNewValidatesConfig(t *testing.T) {
 		t.Errorf("valid config: %v", err)
 	}
 }
+
+func TestAllowanceProjectionNewestEventWins(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	owner, spender, token := xdrtest.Address(7), xdrtest.Address(8), xdrtest.Contract(9)
+	f := facts(100, nil)
+	f.Facts.Approvals = []xdrcompat.Approval{
+		{Token: token, Owner: owner, Spender: spender, Amount: "10", ExpirationLedger: 500},
+		{Token: token, Owner: owner, Spender: spender, Amount: "20", ExpirationLedger: 600},
+	}
+	if err := h.p.Ledger(ctx, f); err != nil {
+		t.Fatal(err)
+	}
+	k := string(entity.Testnet) + "|" + owner + "|" + token + "|" + spender
+	got, ok := h.st.allowances[k]
+	if !ok || got.Amount != "20" || got.ExpirationLedger != 600 || got.lastEvent != 100 {
+		t.Fatalf("projected %+v (ok=%v); the last event must win", got, ok)
+	}
+	// A revocation is amount 0: the row stays, and nothing is resurrected.
+	f = facts(101, nil)
+	f.Facts.Approvals = []xdrcompat.Approval{{Token: token, Owner: owner, Spender: spender, Amount: "0", ExpirationLedger: 0}}
+	if err := h.p.Ledger(ctx, f); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.st.allowances[k]; got.Amount != "0" || got.lastEvent != 101 {
+		t.Errorf("after revoke: %+v", got)
+	}
+	if c := h.st.coverage[entity.Testnet]; c.from != 100 || c.to != 101 {
+		t.Errorf("coverage = %+v; want 100..101", c)
+	}
+}
+
+func TestAllowanceProjectionGapFailsTheLedger(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	if err := h.p.Ledger(ctx, facts(100, nil)); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.p.Ledger(ctx, facts(102, nil)); !errors.Is(err, ingest.ErrGap) {
+		t.Fatalf("err = %v; want a coverage gap", err)
+	}
+}

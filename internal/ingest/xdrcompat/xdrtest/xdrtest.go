@@ -25,6 +25,132 @@ func Address(n byte) string {
 
 func accountID(n byte) xdr.AccountId { return xdr.MustAddress(Address(n)) }
 
+func key(n byte) [32]byte {
+	var k [32]byte
+	for i := range k {
+		k[i] = n
+	}
+	return k
+}
+
+// Contract is the C... strkey of synthetic contract n.
+func Contract(n byte) string {
+	k := key(n)
+	s, err := strkey.Encode(strkey.VersionByteContract, k[:])
+	if err != nil {
+		panic(err)
+	}
+	return s
+}
+
+// MuxedAddress is the M... strkey of synthetic account n under muxed id.
+func MuxedAddress(n byte, id uint64) string {
+	m := xdr.MuxedAccount{
+		Type:     xdr.CryptoKeyTypeKeyTypeMuxedEd25519,
+		Med25519: &xdr.MuxedAccountMed25519{Id: xdr.Uint64(id), Ed25519: key(n)},
+	}
+	return m.Address()
+}
+
+// AccountAddress is the ScVal address for synthetic account n.
+func AccountAddress(n byte) xdr.ScVal {
+	a := xdr.ScAddress{Type: xdr.ScAddressTypeScAddressTypeAccount, AccountId: ptr(accountID(n))}
+	return xdr.ScVal{Type: xdr.ScValTypeScvAddress, Address: &a}
+}
+
+// MuxedScAddress is the ScVal muxed-account address for synthetic account n.
+func MuxedScAddress(n byte, id uint64) xdr.ScVal {
+	a := xdr.ScAddress{
+		Type:         xdr.ScAddressTypeScAddressTypeMuxedAccount,
+		MuxedAccount: &xdr.MuxedEd25519Account{Id: xdr.Uint64(id), Ed25519: key(n)},
+	}
+	return xdr.ScVal{Type: xdr.ScValTypeScvAddress, Address: &a}
+}
+
+// ContractAddress is the ScVal contract address for synthetic contract n.
+func ContractAddress(n byte) xdr.ScVal {
+	c := xdr.ContractId(key(n))
+	a := xdr.ScAddress{Type: xdr.ScAddressTypeScAddressTypeContract, ContractId: &c}
+	return xdr.ScVal{Type: xdr.ScValTypeScvAddress, Address: &a}
+}
+
+// Void is a void ScVal.
+func Void() xdr.ScVal { return xdr.ScVal{Type: xdr.ScValTypeScvVoid} }
+
+// Symbol is a symbol ScVal.
+func Symbol(v string) xdr.ScVal {
+	s := xdr.ScSymbol(v)
+	return xdr.ScVal{Type: xdr.ScValTypeScvSymbol, Sym: &s}
+}
+
+// U32 is a u32 ScVal.
+func U32(v uint32) xdr.ScVal {
+	u := xdr.Uint32(v)
+	return xdr.ScVal{Type: xdr.ScValTypeScvU32, U32: &u}
+}
+
+// I128 is an i128 ScVal.
+func I128(hi int64, lo uint64) xdr.ScVal {
+	p := xdr.Int128Parts{Hi: xdr.Int64(hi), Lo: xdr.Uint64(lo)}
+	return xdr.ScVal{Type: xdr.ScValTypeScvI128, I128: &p}
+}
+
+// SmallI128 is an i128 ScVal for non-negative values below 2^63.
+func SmallI128(v uint64) xdr.ScVal { return I128(0, v) }
+
+// Vec is a vec ScVal.
+func Vec(vals ...xdr.ScVal) xdr.ScVal {
+	v := xdr.ScVec(vals)
+	return xdr.ScVal{Type: xdr.ScValTypeScvVec, Vec: ptr(&v)}
+}
+
+// MapVal is a map ScVal with the given keys in order. Values pair by index.
+func MapVal(keys []string, vals []xdr.ScVal) xdr.ScVal {
+	m := xdr.ScMap{}
+	for i, k := range keys {
+		m = append(m, xdr.ScMapEntry{Key: Symbol(k), Val: vals[i]})
+	}
+	return xdr.ScVal{Type: xdr.ScValTypeScvMap, Map: ptr(&m)}
+}
+
+// RawMap is a map ScVal with caller-chosen entries, for hostile shapes.
+func RawMap(entries ...xdr.ScMapEntry) xdr.ScVal {
+	m := xdr.ScMap(entries)
+	return xdr.ScVal{Type: xdr.ScValTypeScvMap, Map: ptr(&m)}
+}
+
+// Event is a contract event emitted by synthetic contract n.
+func Event(n byte, topics []xdr.ScVal, data xdr.ScVal) xdr.ContractEvent {
+	c := xdr.ContractId(key(n))
+	return xdr.ContractEvent{
+		ContractId: &c,
+		Type:       xdr.ContractEventTypeContract,
+		Body:       xdr.ContractEventBody{V: 0, V0: &xdr.ContractEventV0{Topics: topics, Data: data}},
+	}
+}
+
+// Approve is a synthetic SEP-41 approve event.
+type Approve struct {
+	Token      byte
+	Owner      xdr.ScVal
+	Spender    xdr.ScVal
+	Amount     xdr.ScVal // i128
+	Expiration xdr.ScVal // u32
+	AsMap      bool      // map data form instead of vec
+}
+
+// Event builds the approve event. Extra topics may be appended by the caller.
+func (a Approve) Event(extraTopics ...xdr.ScVal) xdr.ContractEvent {
+	topics := append([]xdr.ScVal{Symbol("approve"), a.Owner, a.Spender}, extraTopics...)
+	data := Vec(a.Amount, a.Expiration)
+	if a.AsMap {
+		data = MapVal([]string{"amount", "live_until_ledger"}, []xdr.ScVal{a.Amount, a.Expiration})
+	}
+	return Event(a.Token, topics, data)
+}
+
+func ptr[T any](v T) *T { return &v }
+
 // Account is an account entry for synthetic account n.
 func Account(n byte, homeDomain string) xdr.LedgerEntry {
 	return xdr.LedgerEntry{Data: xdr.LedgerEntryData{
@@ -96,12 +222,14 @@ func State(e xdr.LedgerEntry) xdr.LedgerEntryChange {
 }
 
 // Ledger describes one synthetic ledger. Each element of Ops becomes one
-// successful transaction with a single operation carrying those changes.
+// successful transaction with a single operation carrying those changes;
+// Events, when present, carries that operation's contract events by index.
 type Ledger struct {
 	Seq      uint32
 	Prev     xdr.Hash
 	Protocol uint32
 	Ops      []xdr.LedgerEntryChanges
+	Events   [][]xdr.ContractEvent
 }
 
 // Hash is the synthetic header hash for seq.
@@ -116,14 +244,26 @@ func (l Ledger) Meta() xdr.LedgerCloseMeta {
 	if l.Protocol == 0 {
 		l.Protocol = 29
 	}
+	n := len(l.Ops)
+	if len(l.Events) > n {
+		n = len(l.Events)
+	}
 	var txs []xdr.TransactionResultMetaV1
-	for _, ch := range l.Ops {
+	for i := 0; i < n; i++ {
+		var ch xdr.LedgerEntryChanges
+		if i < len(l.Ops) {
+			ch = l.Ops[i]
+		}
+		var evs []xdr.ContractEvent
+		if i < len(l.Events) {
+			evs = l.Events[i]
+		}
 		txs = append(txs, xdr.TransactionResultMetaV1{
 			Result: xdr.TransactionResultPair{Result: xdr.TransactionResult{
 				Result: xdr.TransactionResultResult{Code: xdr.TransactionResultCodeTxSuccess, Results: &[]xdr.OperationResult{}},
 			}},
 			TxApplyProcessing: xdr.TransactionMeta{V: 4, V4: &xdr.TransactionMetaV4{
-				Operations: []xdr.OperationMetaV2{{Changes: ch}},
+				Operations: []xdr.OperationMetaV2{{Changes: ch, Events: evs}},
 			}},
 		})
 	}
@@ -142,9 +282,43 @@ func (l Ledger) Meta() xdr.LedgerCloseMeta {
 	}}
 }
 
+// MetaV3 returns l's meta with TransactionMeta v3, which records contract
+// events per transaction instead of per operation: every event in l.Events is
+// attached to the first transaction's SorobanMeta.
+func (l Ledger) MetaV3() xdr.LedgerCloseMeta {
+	meta := l.Meta()
+	var events []xdr.ContractEvent
+	for _, evs := range l.Events {
+		events = append(events, evs...)
+	}
+	for i := range meta.V2.TxProcessing {
+		t := &meta.V2.TxProcessing[i]
+		var evs []xdr.ContractEvent
+		if i == 0 {
+			evs = events
+		}
+		t.TxApplyProcessing = xdr.TransactionMeta{V: 3, V3: &xdr.TransactionMetaV3{
+			SorobanMeta: &xdr.SorobanTransactionMeta{
+				Events:      evs,
+				ReturnValue: xdr.ScVal{Type: xdr.ScValTypeScvVoid},
+			},
+		}}
+	}
+	return meta
+}
+
 // Bytes is the XDR encoding of l.Meta().
 func (l Ledger) Bytes() []byte {
 	b, err := l.Meta().MarshalBinary()
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+// BytesV3 is the XDR encoding of l.MetaV3().
+func (l Ledger) BytesV3() []byte {
+	b, err := l.MetaV3().MarshalBinary()
 	if err != nil {
 		panic(err)
 	}

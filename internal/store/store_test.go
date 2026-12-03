@@ -92,7 +92,7 @@ func TestMigrateFreshDatabase(t *testing.T) {
 	pool := freshDB(t)
 	ctx := context.Background()
 	ran, err := Migrate(ctx, pool)
-	if err != nil || !slices.Equal(ran, []string{"0001_init.sql"}) {
+	if err != nil || !slices.Equal(ran, []string{"0001_init.sql", "0002_allowances.sql"}) {
 		t.Fatalf("ran %v err %v", ran, err)
 	}
 	ran, err = Migrate(ctx, pool)
@@ -105,7 +105,7 @@ func TestMigrateFreshDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"entity", "entity_link", "evidence", "ingest_checkpoint", "public_statement",
+	want := []string{"allowance", "allowance_coverage", "entity", "entity_link", "evidence", "ingest_checkpoint", "public_statement",
 		"schema_migrations", "snapshot", "source", "verdict", "verdict_events"}
 	if !slices.Equal(tables, want) {
 		t.Fatalf("tables %v, want %v (v1 cut list: no report/dispute/webhook/wording_template/scan_job)", tables, want)
