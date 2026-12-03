@@ -122,6 +122,7 @@ Detailed guide: [Verifying a snapshot yourself](verifying-snapshots.html) and [W
 - [What Intel publishes](reference/intel-signals.html) — 4 public signal names (`consistent`, `no_signals`, `caution`, `high_caution`).
 - [Verifying a snapshot yourself](verifying-snapshots.html) — snapshot format specification and shared test vectors.
 - [Measurements](measurements.html): Guard over 12,000 mainnet and 11,518 testnet transactions. Decode rate, how often each finding fires, and latency.
+- [Check in SoroSentinel links](check-links.html): the URL format a wallet or dApp can use to send someone to a check of one transaction.
 - [Project status](status.html) — verified testnet runs, test coverage, and Protocol 30 window.
 - [How SoroSentinel compares](comparison.html) — StellarExpert, Assay, Stellar Agent Guard, contract scanners and transaction explainers.
 - [GitHub Organization](https://github.com/SoroSentinel) — source code for Intel, Guard, and Scan.
