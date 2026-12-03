@@ -33,10 +33,19 @@ summary includes it from now on.
 | Fee-bump envelopes | 4,919 (41%) | 734 (6%) |
 | Transactions with an operation Guard decodes but does not derive effects for (`NC-OPERATION-EFFECTS`) | 8,181 (68%) | 9,694 (84%) |
 
-On mainnet, most of that 68% is DEX offers and claimable balances. Guard
-decodes them and lists them, but it doesn't compute their balance effects yet;
-v1 derives effects for seven operation types. On testnet, it is mostly
-contract invocations, which need simulation.
+On mainnet, most of that 68% was DEX offers and claimable balances. At the
+time of these runs Guard decoded and listed them but did not compute their
+balance effects. On testnet, it is mostly contract invocations, which need
+simulation.
+
+**Update, 2026-12-03:** Guard now derives effects for sell, passive sell and
+buy offers and for creating a claimable balance (Guard PR "derive effects for
+DEX offers and createClaimableBalance"). Re-running the same 12,000 mainnet
+transactions with the same `asOf`, transactions with `NC-OPERATION-EFFECTS`
+fall from 8,181 (68%) to 4,910 (41%). Of those, 4,714 contain a contract call
+that needs simulation, and only 196 still contain an operation without derived
+effects. On testnet the count falls from 9,694 to 9,177. Finding counts did not
+change.
 
 ## How often each finding fires
 
@@ -83,9 +92,11 @@ to 4 of 12,000 mainnet transactions and 29 of 11,518 testnet ones. That rarity
 is what lets `G-ACCOUNT-CONTROL` and `G-SIGNER-ADDED` be `critical` and `high`
 without crying wolf.
 
-**Effects coverage is the main gap.** Most real transactions include an
-operation whose balance effects Guard doesn't compute yet. Offers, claimable
-balances and liquidity pools are the next operations to cover.
+**Effects coverage was the main gap.** With offers and claimable balances
+covered, most of what remains on mainnet is contract calls, which an offline
+check can't resolve without simulation. Claiming a claimable balance and
+liquidity-pool operations are still uncovered: their amounts live in the
+ledger.
 
 ## Latency
 
