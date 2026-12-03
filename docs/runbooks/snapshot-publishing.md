@@ -93,9 +93,9 @@ Clients then fetch:
 https://github.com/SoroSentinel/Sorosentinel-intel/releases/download/snapshot/snapshot-public-latest.json
 ```
 
-The token lives on the host, never in CI. The upload step itself
-(`scripts/publish-snapshot.sh`) is S1 step 2 and is written after G1–G3 are
-decided. Its contract:
+The token lives on the host, never in CI. The upload step is
+`scripts/publish-snapshot.sh` (`cmd/snapshot-verify` checks the file it sends).
+Its contract:
 
 1. Take `snapshot-<network>-latest.json` from the worker's `-snapshot-dir`.
 2. Verify it with the Go verifier against the published public key. Never
@@ -104,6 +104,21 @@ decided. Its contract:
    Never replace the live asset with an older version.
 4. Run from a systemd timer or cron on the host, at most once per snapshot
    interval. Never from CI.
+
+The script takes `SNAPSHOT_DIR`, `SNAPSHOT_PUBLIC_KEY` (64 hex), `GH_TOKEN`, and
+optionally `NETWORK`, `REPO`, `TAG` and `KEY_ID`. It runs
+`go run ./cmd/snapshot-verify` from the checkout by default; on a host without
+Go, build the binary once and point `SNAPSHOT_VERIFY` at it. The verifier can
+also be used by hand:
+
+```
+go run ./cmd/snapshot-verify -file snapshot-public-latest.json -public-key <64 hex>
+# network=public version=12 key_id=snapshot-2026
+```
+
+A live asset that fails verification is reported and treated as version 0, so
+a newer verified file still publishes. The script refuses `CI=true` and exits
+non-zero on any failure; a timer that sees a non-zero exit should alert.
 
 Clients verify in this order and stop at the first failure: `malformed`,
 `revoked_key`, `unknown_key`, `bad_signature`, `network_mismatch`, `rollback`
