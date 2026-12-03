@@ -1,7 +1,7 @@
 # schemas
 
-The only source of truth for contracts between Intel, Scan and Guard.
-Consumers pin a git tag of this repo and never hand-edit copies.
+The contracts between Intel, Scan and Guard live here and nowhere else.
+Consumers pin a git tag of this repo and never hand-edit their copies.
 
 ## Compatibility rules
 
@@ -19,7 +19,8 @@ Consumers pin a git tag of this repo and never hand-edit copies.
 | Date | Schema | Change |
 |---|---|---|
 | 2026-10-27 | `Snapshot` | Signed bytes defined in `snapshot-signing.md` (format version 1). Approved by the owner. |
-| 2026-10-27 | `AnalysisResult` | `effects[].delta_max` may be `null`, meaning no upper bound. Approved by the owner; safe before the first tagged release because no consumer is pinned yet. |
+| 2026-10-27 | `AnalysisResult` | `effects[].delta_max` may be `null`, meaning no upper bound. Approved by the owner. Allowed before the first tagged release because no consumer had pinned the schema yet. |
+| 2026-12-03 | `Allowances` (new) | `sorosentinel.allowances/1` for `GET /v1/allowances/{account}`: additive. Ledger fields are nullable, meaning "no coverage yet"; amounts are i128 decimal strings. Approved by the owner (ADR 0007). |
 
 ## Contents
 
