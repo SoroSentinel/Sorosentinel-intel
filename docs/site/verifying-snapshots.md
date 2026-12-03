@@ -135,3 +135,9 @@ testnet evidence verified with `Verify` OK, and changing one entry produced
   is why `pinnedKeys` is a map from `key_id` rather than a single key.
 - Nothing is deployed yet, so there is no public snapshot URL and no production
   public key to pin. See `status.html`.
+
+The operator procedure — key generation, publishing, what clients show when
+publishing stops, rotation with a two-pin overlap, and revocation — is in
+[`docs/runbooks/snapshot-publishing.md`](https://github.com/SoroSentinel/sorosentinel-intel/blob/main/docs/runbooks/snapshot-publishing.md).
+It waits on three deployment decisions (key location, worker host, public URL)
+and is written so those decisions slot into it.

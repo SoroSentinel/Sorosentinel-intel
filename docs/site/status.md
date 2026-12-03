@@ -76,7 +76,7 @@ published, on `127.0.0.1`.
 | Scan → Intel | **Wired 2026-11-01.** `scanevidence` validates and ingests `ScanReport` JSON into write-once evidence and recomputes verdicts | Closed (Intel #50 / PR #94) |
 | Product-flow demo | **Recorded on 2026-11-01.** `sorosentinel-intel/media/demo-flow.mp4` — 88 seconds of the real flow, every line verbatim stdout from the run written up in `docs/runbooks/demo-rerun-2026-11.md` §6. The three brand films are identity pieces and do not substitute for it | Closed; re-shoot after Protocol 30 (below) |
 
-Eleven runbooks exist in `sorosentinel-intel/docs/runbooks/`. There is no
+Twelve runbooks exist in `sorosentinel-intel/docs/runbooks/`. There is no
 `mainnet-launch.md`, because there has been no launch attempt.
 
 ## Protocol 30
