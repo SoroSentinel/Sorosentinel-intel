@@ -9,27 +9,42 @@
 ![Stellar](https://img.shields.io/badge/Stellar-Soroban-black)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-Intel is the evidence and reputation backbone of SoroSentinel. It reads Stellar ledger data, runs rule-based detectors (look-alike asset codes, home-domain mismatches, account-takeover patterns), stores the raw evidence behind every signal, and publishes the results as a REST API and an Ed25519-signed snapshot that wallets can check offline. It also owns the shared schemas and the approved wording that every public statement must come from.
+Intel holds SoroSentinel's evidence and reputation data. It reads Stellar ledger data and runs rule-based detectors. Today these flag look-alike asset codes and home-domain mismatches, and store Scan's contract reports as evidence. Intel keeps the raw evidence behind every signal and publishes the results two ways: a REST API, and an Ed25519-signed snapshot that wallets can check offline.
 
-Part of **SoroSentinel**, security tooling for the Stellar ecosystem. It advises; it never controls the network and never touches private keys.
+Intel also owns the schemas the three repos share, and the approved wording that every public statement must come from. It indexes SEP-41 token allowances for Guard's `allowances` command. It ships `toml-lint`, a linter for asset issuers' `stellar.toml` files.
+
+It is part of **SoroSentinel**, security tooling for the Stellar ecosystem. SoroSentinel advises. It never controls the network and never touches private keys.
 
 ## Watch it work
 
 [![A 23-second film: the word "verdict" struck through, then one testnet ledger's evidence chain assembling row by row, then the four internal levels Intel never publishes](media/sorosentinel-intel.jpg)](media/sorosentinel-intel.mp4)
 
-No real account, asset or transaction hash appears in it: the issuer is shown truncated and the ledger number is a public testnet sequence. The panel is the Phase 1 exit test as recorded in `docs/runbooks/phase1-exit-test-results-2026-10.md` — one look-alike asset, two stored evidence rows, an automated-cap rule, a snapshot signed with Ed25519, and the public signal a wallet can verify for itself. `snapshot: bad signature` is what a copy with one entry changed fails with; Guard then reports `partial`, never a clean result. The four words struck through near the end are the internal levels that never leave Intel — what it publishes is `consistent`, `no_signals`, `caution` or `high_caution`.
+No real account, asset or transaction hash appears in it. The issuer is shown shortened, and the ledger number is a public testnet sequence.
+
+The panel is the Phase 1 exit test, as recorded in `docs/runbooks/phase1-exit-test-results-2026-10.md`. It shows:
+- one look-alike asset;
+- two stored evidence rows;
+- the rule that caps automated signals;
+- a snapshot signed with Ed25519;
+- the public signal a wallet can check for itself.
+
+`snapshot: bad signature` is the error a copy with one entry changed produces; Guard then reports `partial`, never a clean result. The four words struck through near the end are internal levels that never leave Intel. What Intel publishes is `consistent`, `no_signals`, `caution` or `high_caution`.
 
 Music: ["Business Moves Vol. 12"](https://www.ende.app) by Sascha Ende, used under CC BY 4.0.
 
 ### The whole flow, end to end
 
-[![An 88-second film: one asset key printed on a run record — issued on testnet, stored as evidence, given a `caution` signal, packed into a signed snapshot, then stopped by Guard as `findings_present`](media/demo-flow.jpg)](media/demo-flow.mp4)
+[![An 88-second film: one asset key printed on a run record, issued on testnet, stored as evidence, given a `caution` signal, packed into a signed snapshot, then stopped by Guard as `findings_present`](media/demo-flow.jpg)](media/demo-flow.mp4)
 
-That is Intel plus Guard in one command: seven steps, 4 minutes 8 seconds, measured. Every line of product text in the film is verbatim stdout from the 13:14Z run of `make demo` on 2026-11-01, whose numbers are in [docs/runbooks/demo-rerun-2026-11.md](docs/runbooks/demo-rerun-2026-11.md) §6 — nothing is mocked up and no screen was redrawn. Accounts are abbreviated to their first and last characters; they are throwaway testnet accounts.
+This is Intel and Guard together, run by one command: seven steps, measured at 4 minutes 8 seconds. Every line of product text in the film is verbatim output from the 13:14Z run of `make demo` on 2026-11-01. That run's numbers are in [docs/runbooks/demo-rerun-2026-11.md](docs/runbooks/demo-rerun-2026-11.md) §6. Nothing was mocked up and no screen was redrawn. The accounts are throwaway testnet accounts, shortened to their first and last characters.
 
-Two things the film shows instead of claiming. `"statements": []` is printed with its reason next to it: all twelve wording templates are still draft, so the renderer fails closed and the API answers with a level and facts, no sentence. And `not_checked: NC-EXECUTION-TIME` appears on both Guard results, including the control — a clean result still carries what was not checked. The film does not show contract WASM scanning, because `make demo` does not run it.
+Two details in the film are worth reading:
+- `"statements": []` is printed with its reason next to it. All twelve wording templates are still drafts, so the renderer refuses to produce a sentence, and the API answers with a level and facts only.
+- `not_checked: NC-EXECUTION-TIME` appears on both Guard results, including the control run. Even a clean result lists what was not checked.
 
-**Re-running it has an expiry date, and that is the product working.** Testnet reaches Protocol 30 at **2026-11-03 17:00 UTC**; this build pins XDR for protocol 29 (`xdrcompat.MaxProtocol`), so from that ledger onward `make demo` stops at step 4 with `intel-worker stopped` and an `unsupported protocol version` error. Ingestion refuses to guess a ledger shape it has not been taught, so it halts rather than returning something that looks clean. The film above is a recording of a passing run; [docs/runbooks/protocol-30-preflight-2026-10.md](docs/runbooks/protocol-30-preflight-2026-10.md) is the procedure that makes it pass again, and it waits on the `go-stellar-sdk` v0.8.0 pin (issue #37) — not on raising the ceiling, which would be the wrong fix.
+The film doesn't show contract WASM scanning, because `make demo` doesn't run it.
+
+The film was recorded on Protocol 29. Testnet moved to Protocol 30 on 2026-11-03. Before #110, ingestion stopped at the first Protocol 30 ledger with an `unsupported protocol version` error; it is built to halt rather than guess at a ledger format it doesn't know. #110 moved to `go-stellar-sdk` v0.8.0 and raised `xdrcompat.MaxProtocol` to 30, following [docs/runbooks/protocol-30-preflight-2026-10.md](docs/runbooks/protocol-30-preflight-2026-10.md). The demo has not been re-recorded since.
 
 Music: ["Business Moves Vol. 9"](https://www.ende.app) by Sascha Ende, used under CC BY 4.0. Sound effects are CC0 from [Kenney.nl](https://kenney.nl) (keyboard set by unicae_games).
 
@@ -41,44 +56,43 @@ Music: ["Business Moves Vol. 9"](https://www.ende.app) by Sascha Ende, used unde
 
 ## Community
 
-Questions and coordination: [Issues](https://github.com/SoroSentinel/Sorosentinel-intel/issues). Live documentation: [Documentation site](https://sorosentinel.github.io/Sorosentinel-intel/).
+Ask questions and coordinate in [Issues](https://github.com/SoroSentinel/Sorosentinel-intel/issues). The documentation is on the [documentation site](https://sorosentinel.github.io/Sorosentinel-intel/).
 
 ## How the pieces fit
 
 | Repo | Language | Role |
 |---|---|---|
-| [Sorosentinel-intel](https://github.com/SoroSentinel/Sorosentinel-intel) | Go | Evidence, detectors, signals, API, signed snapshot, shared schemas |
-| [Sorosentinel-guard](https://github.com/SoroSentinel/Sorosentinel-guard) | TypeScript | Pre-signing transaction analysis SDK for wallets |
-| [Sorosentinel-scan](https://github.com/SoroSentinel/Sorosentinel-scan) | Rust | Static triage of deployed Soroban WASM |
+| [Sorosentinel-intel](https://github.com/SoroSentinel/Sorosentinel-intel) | Go | This repo: evidence, detectors, signals, API, signed snapshot, allowance index, `toml-lint`, shared schemas |
+| [Sorosentinel-guard](https://github.com/SoroSentinel/Sorosentinel-guard) | TypeScript | Pre-signing transaction analysis: SDK, `sorosentinel` CLI, MCP server, browser extension, [web playground](https://sorosentinel.github.io/Sorosentinel-guard/) |
+| [Sorosentinel-scan](https://github.com/SoroSentinel/Sorosentinel-scan) | Rust | Static triage of deployed Soroban WASM, plus a GitHub Action with SARIF output |
 
-Data flows Scan → Intel → signed snapshot/API → Guard. The repos only talk through versioned schemas owned by Intel.
+Data flows from Scan to Intel, then through the signed snapshot or API to Guard. The repos only talk through versioned schemas, and Intel owns those schemas.
 
 ## Status
 
-**v0.1.0 released on 2026-11-01.** The Phase 1 exit test passed on testnet on 2026-10-28: a look-alike asset is flagged, a signed snapshot is published, and Guard warns before signing.
+v0.1.0 was released on 2026-11-01. The Phase 1 exit test passed on testnet on 2026-10-28: a look-alike asset was flagged, a signed snapshot was published, and Guard warned before signing.
 
-In place:
-- Stellar RPC ingestion with checkpoints, gap detection and a per-network single-writer lock
-- the asset look-alike and home-domain detectors, with the SSRF-safe fetcher
-- Postgres evidence and verdict storage with a reproducible rule table
-- Scan reports stored as evidence
-- `intel-worker`, publishing an Ed25519-signed snapshot, and the read API (`intel-api`)
-- alert classification with on-call runbooks
-- shared schemas and vectors
-- the fail-closed wording renderer
+Done:
+- Stellar RPC ingestion with checkpoints, gap detection and a single-writer lock per network, on Protocol 30 (`go-stellar-sdk` v0.8.0, #110).
+- The asset look-alike and home-domain detectors, with the SSRF-safe fetcher.
+- Postgres storage for evidence and verdicts, with a reproducible rule table. Scan reports are stored as evidence.
+- `intel-worker`, which publishes an Ed25519-signed snapshot, and the read API, `intel-api`.
+- SEP-41 allowance index: approve events from every ingested ledger, exact i128 amounts and a stated coverage window, served at `GET /v1/allowances/{account}` (schema `sorosentinel.allowances/1`, #122).
+- `toml-lint`, the `stellar.toml` linter (#123).
+- Pre-launch hardening: release tags, rate limits, database TLS, snapshot size cap (#111).
+- Alert classification with on-call runbooks, the shared schemas and vectors, and the wording renderer, which refuses unapproved templates.
 
-Not yet:
-- **Counsel-approved wording.** All templates are drafts, so findings carry facts but no prose (#32).
-- **A hosted deployment.** GCP is chosen (ADR 0006); see #33.
-- **A KMS-held signing key** (#34).
-- **The three remaining v1 detectors** (#47, #48, #49).
-- **The Protocol 30 XDR bump** (#37). The upgrade script is staged; testnet ingestion halts by design from the testnet upgrade on 2026-11-03 until the bump lands.
+Not yet done:
+- Counsel-approved wording. All templates are drafts, so findings carry facts but no prose (#32).
+- A hosted deployment. GCP is chosen (ADR 0006); see #33.
+- A signing key held in KMS (#34).
+- Three more v1 detectors: issuer flags (#47), trustline spam (#48), and signer and threshold changes (#49).
 
-How SoroSentinel relates to StellarExpert, Assay and other Stellar tools: [comparison page](https://sorosentinel.github.io/Sorosentinel-intel/comparison.html).
+The [comparison page](https://sorosentinel.github.io/Sorosentinel-intel/comparison.html) explains how SoroSentinel relates to StellarExpert, Assay and other Stellar tools.
 
 ## Quick start
 
-Prerequisites: Go 1.27+ and GNU Make.
+You need Go 1.27 or later and GNU Make.
 
 ```bash
 git clone https://github.com/SoroSentinel/Sorosentinel-intel.git
@@ -92,6 +106,8 @@ make verify
 | `make verify` | gofmt check, `go vet`, wordlint, tests, shared vectors, docs drift check |
 | `make test` | Unit tests |
 | `make lint` | gofmt, `go vet`, wordlint |
+| `make test-integration` | Store, pipeline and API tests against a throwaway Postgres 16 (`INTEL_TEST_DATABASE_URL`) |
+| `make demo` | The local testnet demo stack (Docker or Colima; see `docs/runbooks/local-demo.md`) |
 | `scripts/sync-docs.sh` | Regenerate `AGENTS.md` and push doc copies into the sibling repos |
 
 ## Repository layout
@@ -100,15 +116,39 @@ make verify
 |---|---|
 | `schemas/` | Cross-repo contracts (JSON Schema, OpenAPI) and shared test vectors |
 | `wording/` | Approved public text templates, attribution block, blocklist |
-| `internal/` | Entity keys, signal mapping, wording renderer (more to come) |
+| `internal/` | Ingestion, detectors, evidence, verdicts, snapshot builder, API, fetcher, wording renderer |
+| `migrations/` | Forward-only Postgres migrations, including `0002_allowances` |
+| `cmd/intel-ingest/`, `cmd/intel-worker/`, `cmd/intel-api/` | Ingestion, the worker that publishes snapshots, and the read API |
+| `cmd/toml-lint/` | The `stellar.toml` linter (see below) |
 | `cmd/wordlint/` | Template and blocklist lint, run in CI |
 | `cmd/intel-fuzz-seeds/` | Exports deployed contract WASM for Scan's fuzzer (see below) |
+| `deploy/` | Docker Compose stack and monitoring for a self-hosted deployment |
 | `docs/` | Canonical PRD, architecture, ADRs and agent instructions |
+
+## Lint a `stellar.toml` (`toml-lint`)
+
+For asset issuers. `toml-lint` fetches `https://<domain>/.well-known/stellar.toml` through Intel's SSRF-safe fetcher. It checks what SEP-1 requires that can be observed from the response and the chain: location, the 100 KB cap, the `Access-Control-Allow-Origin` header, `NETWORK_PASSPHRASE`, `ACCOUNTS`, and `[[CURRENCIES]]` entries. With `-rpc`, it also checks each issuer's `home_domain`.
+
+```bash
+go run ./cmd/toml-lint -domain example.org -network public -rpc https://<rpc-host>
+```
+
+| Flag | Meaning |
+|---|---|
+| `-domain` | The issuer domain to lint |
+| `-network` | `public` (default) or `testnet` |
+| `-rpc` | Stellar RPC endpoint (https only) for the `home_domain` cross-check; without it, that check is reported as not performed |
+| `-reference` | A file of reference domains, one per line, for the look-alike check; without it, that check is not performed |
+| `-timeout` | Cap on the whole run, including fetches and RPC calls |
+| `-as-of` | RFC 3339 instant recorded as `as_of` (default: now, read once) |
+| `-json` | Print one JSON line instead of indented JSON |
+
+The output is structured JSON only: check ids and facts. No wording template exists yet for these observations, so the command prints no sentences. Exit codes follow the CLI's: 0 no issues, 1 findings, 2 usage or input, 3 partial (a check was not performed), 4 unanalyzable, 5 configuration.
 
 ## Contract WASM for Scan's fuzzer
 
-Scan cannot fetch (it depends on neither an HTTP client nor the Stellar XDR
-definitions); Intel already reads both. `cmd/intel-fuzz-seeds` pages ledger
+Scan can't fetch anything: it has neither an HTTP client nor the Stellar XDR
+definitions, and Intel already has both. `cmd/intel-fuzz-seeds` pages ledger
 metadata over Stellar RPC, extracts each `ContractCode` entry's WASM, and writes
 `<sha256>.wasm` files for `make fuzz` in
 [Sorosentinel-scan](https://github.com/SoroSentinel/Sorosentinel-scan):
@@ -117,20 +157,20 @@ metadata over Stellar RPC, extracts each `ContractCode` entry's WASM, and writes
 go run ./cmd/intel-fuzz-seeds -out ../Sorosentinel-scan/fuzz/seeds/scan -span 5000
 ```
 
-It refuses any network whose passphrase it does not know, halts on a ledger gap
-or on XDR this build cannot decode exactly, caps output size and module count,
-and writes only public ledger data into a gitignored directory. Measured on SDF
-testnet on 2026-10-28: 73 distinct modules (1.1 MB) in 3000 ledgers, so use a
-wide `-span`. Nothing here is evidence or a verdict: the files are parser inputs
-and are re-checked against the hash in the ledger entry they came from.
+It refuses a network whose passphrase it doesn't know. It halts on a ledger gap
+or on XDR this build can't decode exactly, caps the output size and module
+count, and writes only public ledger data, into a gitignored directory. On SDF
+testnet on 2026-10-28 it found 73 distinct modules (1.1 MB) in 3,000 ledgers, so
+use a wide `-span`. The files are parser inputs, not evidence or verdicts, and
+each is re-checked against the hash in the ledger entry it came from.
 
 ## Contributing
 
-Pick an open issue (every issue is labeled by difficulty, type and area; new contributors can start with `good first issue`), comment to be assigned, then follow [CONTRIBUTING.md](CONTRIBUTING.md) and the [code of conduct](CODE_OF_CONDUCT.md). Every PR must pass `make verify`. AI coding agents must follow [AGENTS.md](AGENTS.md).
+Every issue is labelled by difficulty, type and area, and `good first issue` is the place to start. Comment on one to be assigned, then follow [CONTRIBUTING.md](CONTRIBUTING.md) and the [code of conduct](CODE_OF_CONDUCT.md). Every PR must pass `make verify`. AI coding agents must follow [AGENTS.md](AGENTS.md).
 
 ## Security
 
-Do not open public issues for vulnerabilities. See [SECURITY.md](SECURITY.md). This code is **not audited**.
+Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md), not in a public issue. This code has **not been audited**.
 
 ## Contributors
 

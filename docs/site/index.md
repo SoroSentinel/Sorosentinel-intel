@@ -23,9 +23,6 @@ The film above shows the complete flow running across testnet in one command (`m
 6. Guard analyzes the transaction envelope offline and returns `findings_present` with `G-TRUST-FLAGGED`.
 7. A control transaction returns `no_issues_found`.
 
-> [!NOTE]
-> **Protocol 30 schedule notice:** Testnet upgrades to Protocol 30 on **2026-11-03 17:00 UTC**. During the 4.5-hour dependency cooldown until `go-stellar-sdk` v0.8.0 clears (2026-11-03 21:30 UTC), ingestion halts by design rather than guessing unknown XDR structures. See the [status page](status.html) for details.
-
 ## The three components, one pipeline
 
 ```
@@ -124,6 +121,7 @@ Detailed guide: [Verifying a snapshot yourself](verifying-snapshots.html) and [W
 - [What Scan reports](reference/scan-indicators.html) — 7 capability indicators, interface validation rules, and caps.
 - [What Intel publishes](reference/intel-signals.html) — 4 public signal names (`consistent`, `no_signals`, `caution`, `high_caution`).
 - [Verifying a snapshot yourself](verifying-snapshots.html) — snapshot format specification and shared test vectors.
+- [Measurements](measurements.html): Guard over 12,000 mainnet and 11,518 testnet transactions. Decode rate, how often each finding fires, and latency.
 - [Project status](status.html) — verified testnet runs, test coverage, and Protocol 30 window.
 - [How SoroSentinel compares](comparison.html) — StellarExpert, Assay, Stellar Agent Guard, contract scanners and transaction explainers.
 - [GitHub Organization](https://github.com/SoroSentinel) — source code for Intel, Guard, and Scan.

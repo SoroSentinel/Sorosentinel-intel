@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -151,5 +152,58 @@ func TestStellarTOMLURLRejectsBadDomains(t *testing.T) {
 		if _, err := StellarTOMLURL(d); !errors.Is(err, ErrBlocked) {
 			t.Errorf("%q: want ErrBlocked, got %v", d, err)
 		}
+	}
+}
+
+func TestResultCarriesHeaders(t *testing.T) {
+	f := newServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Write([]byte("VERSION=\"2.0.0\"\n"))
+	}, loopbackOnly)
+	res, err := f.Get(context.Background(), "https://example.com/.well-known/stellar.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Header.Get("Content-Type") != "text/plain" || res.Header.Get("Access-Control-Allow-Origin") != "*" {
+		t.Fatalf("headers = %v", res.Header)
+	}
+}
+
+func TestRedirectAllowOption(t *testing.T) {
+	sameSite := func(from, to *url.URL) error {
+		if to.Hostname() != from.Hostname() && to.Hostname() != "www."+from.Hostname() {
+			return errors.New("redirect off site")
+		}
+		return nil
+	}
+	cases := map[string]struct {
+		target string
+		block  bool
+	}{
+		"same host":     {"https://example.com/moved", false},
+		"www subdomain": {"https://www.example.com/moved", false},
+		"other host":    {"https://example.org/.well-known/stellar.toml", true},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/moved" {
+					w.Write([]byte("ok"))
+					return
+				}
+				http.Redirect(w, r, c.target, http.StatusFound)
+			}))
+			t.Cleanup(srv.Close)
+			tlsCfg := srv.Client().Transport.(*http.Transport).TLSClientConfig
+			f := New(WithRootCAs(tlsCfg), WithTestServer(srv.Listener.Addr().String(), loopbackOnly), WithRedirectAllow(sameSite))
+			_, err := f.Get(context.Background(), "https://example.com/.well-known/stellar.toml")
+			if c.block && !errors.Is(err, ErrBlocked) {
+				t.Fatalf("want ErrBlocked, got %v", err)
+			}
+			if !c.block && err != nil {
+				t.Fatalf("want the redirect followed, got %v", err)
+			}
+		})
 	}
 }

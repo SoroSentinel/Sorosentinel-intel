@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"io/fs"
 	"path"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -94,6 +96,66 @@ func TestSchemasOpenAPIWellFormed(t *testing.T) {
 	}
 	if len(doc.Paths) == 0 {
 		t.Error("no paths defined")
+	}
+}
+
+// The Guard client rejects an index it cannot parse in full, so Allowances.json
+// must describe exactly what api.AllowancesResponse emits: nullable coverage
+// ledgers and a canonical i128 amount (up to 39 digits, no sign, no leading 0).
+func TestAllowancesContract(t *testing.T) {
+	raw, err := FS.ReadFile("jsonschema/Allowances.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Required   []string `json:"required"`
+		Properties map[string]struct {
+			Type    any    `json:"type"`
+			Pattern string `json:"pattern"`
+			Items   struct {
+				Required   []string `json:"required"`
+				Properties map[string]struct {
+					Type    any    `json:"type"`
+					Pattern string `json:"pattern"`
+				} `json:"properties"`
+			} `json:"items"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	required := strings.Join(doc.Required, ",")
+	for _, field := range []string{"schema", "network", "account", "latest_ledger", "covered_from_ledger", "covered_to_ledger", "allowances"} {
+		if !strings.Contains(required, field) {
+			t.Errorf("required is missing %q: %s", field, required)
+		}
+	}
+	for _, field := range []string{"latest_ledger", "covered_from_ledger", "covered_to_ledger"} {
+		types, ok := doc.Properties[field].Type.([]any)
+		if !ok || !slices.Contains(types, "null") {
+			t.Errorf("%s must be nullable; got %v", field, doc.Properties[field].Type)
+		}
+	}
+	item := doc.Properties["allowances"].Items
+	itemRequired := strings.Join(item.Required, ",")
+	for _, field := range []string{"token", "spender", "amount", "expiration_ledger", "expired", "last_event_ledger"} {
+		if !strings.Contains(itemRequired, field) {
+			t.Errorf("allowance item is missing required %q: %s", field, itemRequired)
+		}
+	}
+	pattern, err := regexp.Compile(item.Properties["amount"].Pattern)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ok := range []string{"0", "42", "18446744073709551616", "170141183460469231731687303715884105727"} {
+		if !pattern.MatchString(ok) {
+			t.Errorf("amount pattern rejects %q", ok)
+		}
+	}
+	for _, bad := range []string{"-1", "01", "1.5", "", "1701411834604692317316873037158841057280"} {
+		if pattern.MatchString(bad) {
+			t.Errorf("amount pattern accepts %q", bad)
+		}
 	}
 }
 

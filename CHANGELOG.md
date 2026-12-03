@@ -4,6 +4,10 @@ All notable changes to this repository. Versions follow [Semantic Versioning](ht
 
 ## [Unreleased]
 
+- Snapshot publishing implemented: `cmd/snapshot-verify` (offline verification against a pinned key) and `scripts/publish-snapshot.sh` (verify, compare version with the live release asset, upload only if higher, refuse CI), per the runbook's contract (BUILD_PLAN_SOLID S1 step 2; host and token still gated by G2/G3).
+- Runbook for publishing the signed snapshot: key generation, rotation with a two-pin overlap, key revocation, and the client states when publishing stops (`docs/runbooks/snapshot-publishing.md`; BUILD_PLAN_SOLID S1 step 1, deployment decisions G1–G3 still open).
+- SEP-41 allowance projection and `GET /v1/allowances/{account}`: approve events from every ingested ledger, exact i128 amounts, coverage window, and revocations kept but never listed (BUILD_PLAN #9; new schema `sorosentinel.allowances/1`, additive endpoint).
+- `cmd/toml-lint`: SEP-1 `stellar.toml` linter for asset issuers (fetcher reuse, TOML subset reader in `internal/tomldoc`, issuer `home_domain` cross-check via Stellar RPC). JSON-only output until a wording template exists.
 - Docs site: comparison with existing Stellar tools (StellarExpert, Assay, Stellar Agent Guard, contract scanners, transaction explainers).
 - Protocol 30 upgrade script, staged until `go-stellar-sdk` v0.8.0 clears the 14-day dependency rule on 2026-11-03 (#37).
 - Code of conduct and changelog.

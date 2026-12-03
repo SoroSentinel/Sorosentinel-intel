@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"sort"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/entity"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/evidence"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/fetcher"
+	"github.com/SoroSentinel/Sorosentinel-intel/internal/ingest"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/signal"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/snapshot"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/store"
@@ -34,7 +36,17 @@ type memStore struct {
 	events    []verdict.Event
 	snapshots []store.SnapshotRecord
 	recordErr error
+	// SEP-41 allowance projection, keyed network|owner|token|spender.
+	allowances map[string]memAllowance
+	coverage   map[entity.Network]memCoverage
 }
+
+type memAllowance struct {
+	store.Allowance
+	lastEvent uint32
+}
+
+type memCoverage struct{ from, to uint32 }
 
 type memRow struct {
 	evidence.Evidence
@@ -46,7 +58,8 @@ func newMemStore() *memStore {
 	return &memStore{
 		sources: map[string]evidence.SourceKind{}, sourceIDs: map[string]int16{},
 		entities: map[string]int64{}, keys: map[int64]snapshot.Entity{}, nets: map[int64]entity.Network{},
-		verdicts: map[int64]*verdict.Verdict{},
+		verdicts:   map[int64]*verdict.Verdict{},
+		allowances: map[string]memAllowance{}, coverage: map[entity.Network]memCoverage{},
 	}
 }
 
@@ -171,6 +184,29 @@ func (m *memStore) Recompute(_ context.Context, id int64, asOf time.Time, rs ver
 		m.events = append(m.events, ev)
 	}
 	return next, changed, nil
+}
+
+func (m *memStore) ProjectAllowances(_ context.Context, n entity.Network, seq uint32, rows []store.Allowance) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, ok := m.coverage[n]
+	switch {
+	case !ok:
+		c = memCoverage{from: seq, to: seq}
+	case seq == c.to+1:
+		c.to = seq
+	case seq > c.to+1:
+		return fmt.Errorf("%w: allowance coverage ends at %d, got %d", ingest.ErrGap, c.to, seq)
+	}
+	m.coverage[n] = c
+	for _, a := range rows {
+		k := string(n) + "|" + a.Owner + "|" + a.Token + "|" + a.Spender
+		if prev, seen := m.allowances[k]; seen && prev.lastEvent > seq {
+			continue
+		}
+		m.allowances[k] = memAllowance{Allowance: a, lastEvent: seq}
+	}
+	return nil
 }
 
 func (m *memStore) ListFlagged(_ context.Context, n entity.Network) ([]snapshot.Entity, error) {

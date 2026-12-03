@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:sorosentinel:schema:v1:Allowances",
+  "title": "Allowances",
+  "description": "GET /v1/allowances/{account}: live SEP-41 allowances projected from approve events. A null ledger field means the projection has no coverage for that span; that is reported as such, never as 'no allowances exist'.",
+  "type": "object",
+  "required": ["schema", "network", "account", "latest_ledger", "covered_from_ledger", "covered_to_ledger", "allowances"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": { "const": "sorosentinel.allowances/1" },
+    "network": { "$ref": "urn:sorosentinel:schema:v1:common#/$defs/network" },
+    "account": {
+      "description": "The G... account. A muxed M... input is normalized to its G... account.",
+      "type": "string",
+      "pattern": "^G[A-Z2-7]{55}$"
+    },
+    "latest_ledger": {
+      "description": "Last ledger the ingestion checkpoint recorded; null when ingestion has never run for the network.",
+      "type": ["integer", "null"],
+      "minimum": 1
+    },
+    "covered_from_ledger": {
+      "description": "First ledger the allowance projection processed; null when it has never run.",
+      "type": ["integer", "null"],
+      "minimum": 1
+    },
+    "covered_to_ledger": {
+      "description": "Last ledger the allowance projection fully applied; null when it has never run.",
+      "type": ["integer", "null"],
+      "minimum": 1
+    },
+    "allowances": {
+      "description": "Live allowances (amount > 0), sorted by (token, spender). Revocations keep their row in storage but never appear here.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["token", "spender", "amount", "expiration_ledger", "expired", "last_event_ledger"],
+        "additionalProperties": false,
+        "properties": {
+          "token": {
+            "description": "SEP-41 token contract.",
+            "type": "string",
+            "pattern": "^C[A-Z2-7]{55}$"
+          },
+          "spender": {
+            "type": "string",
+            "pattern": "^G[A-Z2-7]{55}$"
+          },
+          "amount": {
+            "description": "Exact i128 base units as a canonical non-negative decimal string (no leading zeros).",
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,38})$"
+          },
+          "expiration_ledger": {
+            "description": "SEP-41 live_until_ledger; 0 means the allowance never expires.",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295
+          },
+          "expired": {
+            "description": "expiration_ledger is non-zero and earlier than covered_to_ledger. Depends only on stored data, never the wall clock.",
+            "type": "boolean"
+          },
+          "last_event_ledger": {
+            "description": "Ledger of the newest approve event applied to this row.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4294967295
+          }
+        }
+      }
+    }
+  }
+}

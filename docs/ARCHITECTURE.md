@@ -144,6 +144,7 @@ Three repos in three languages will drift unless the contract between them is ma
 | `GET /v1/entities/{type}/{id}?network=` | Verdict + evidence summary |
 | `POST /v1/entities:batchGet` | Up to N entities (used by Guard fallback and exchanges) |
 | `GET /v1/snapshots/latest`, `GET /v1/snapshots/{version}` | Snapshot metadata/download |
+| `GET /v1/allowances/{account}?network=` | Live SEP-41 allowances with the projection's coverage window (#9) |
 | `POST /v1/reports` | Community report (P1) |
 | `POST /v1/disputes` | Appeal (P1) |
 | `POST /v1/scan-callbacks` | Receive Scan results (internal, signed) |

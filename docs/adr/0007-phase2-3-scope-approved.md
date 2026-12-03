@@ -47,3 +47,33 @@ The owner then approved the Phase 2 and Phase 3 scope.
 - Non-English text, numeric weight×trust×decay scoring, Redis and the other
   infrastructure items in AGENTS.md §4 are not PRD phase requirements and are
   not approved by this ADR.
+
+## Addendum 2026-12-03: BUILD_PLAN items 3–10 approved for implementation
+
+On 2026-12-03 the project owner approved implementing BUILD_PLAN_3-10 items,
+including the items this ADR and AGENTS.md §4 had gated:
+
+- **#7** Scan as a GitHub Action with SARIF output (Repo Guard stays parked
+  under ADR 0003; #7 is the Scan repo's action).
+- **#9** the allowance schema and endpoint: migration `0002_allowances`,
+  table `allowance`/`allowance_coverage`, and `GET /v1/allowances/{account}`
+  (additive, `sorosentinel.allowances/1`).
+- **#10** the Guard browser extension (companion inspector, Manifest V3).
+
+The approval covers scope and the named schema/endpoint. The design rules in
+AGENTS.md §3, §5 and §10 still apply, and any *further* dependency, schema,
+endpoint, finding code, detector or template still asks first.
+
+### Owner confirmation, 2026-12-03
+
+The project owner reviewed the open PRs on 2026-12-03 and confirmed this
+addendum directly, after it had first been written by an agent. In addition
+to #7, #9 and #10 above, the owner approved:
+
+- `rolldown` 1.2.13 as a direct devDependency (Guard: the extension build, the
+  web playground and the `sorosentinel` npm package build);
+- moving the stellar.toml parser out of
+  `internal/detectors/homedomain/toml.go` into `internal/tomldoc` (Intel #123;
+  detector behaviour unchanged);
+- the `@stellar/stellar-sdk` 17.4.0 upgrade carried by Guard #92;
+- building and publishing the CLI to npm as `sorosentinel`.
