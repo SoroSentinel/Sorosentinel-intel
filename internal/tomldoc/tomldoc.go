@@ -19,6 +19,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -674,7 +675,7 @@ func (p *tomlParser) escape(sb *strings.Builder) error {
 			return ErrSyntax
 		}
 		r, err := strconv.ParseUint(string(p.b[p.i:p.i+n]), 16, 32)
-		if err != nil || !utf8.ValidRune(rune(r)) {
+		if err != nil || r > unicode.MaxRune || !utf8.ValidRune(rune(r)) {
 			return ErrSyntax
 		}
 		p.i += n

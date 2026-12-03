@@ -81,15 +81,17 @@ func TestParseEmptyAndComments(t *testing.T) {
 
 func TestParseHostile(t *testing.T) {
 	for name, body := range map[string]string{
-		"control byte":       "VERSION = \"a\x01b\"",
-		"lone CR":            "a = 1\rb = 2",
-		"invalid utf8":       "a = \"\xff\"",
-		"unterminated array": "ACCOUNTS = [\"G",
-		"deep arrays":        "x = " + strings.Repeat("[", 10000) + strings.Repeat("]", 10000),
-		"too many accounts":  "ACCOUNTS = [" + strings.Repeat("\"G\",", maxAccounts+1) + "]",
-		"header garbage":     "[[CURRENCIES]] x",
-		"duplicate key":      "NETWORK_PASSPHRASE = \"a\"\nNETWORK_PASSPHRASE = \"b\"",
-		"dup table":          "[a]\n[a]",
+		"control byte":          "VERSION = \"a\x01b\"",
+		"lone CR":               "a = 1\rb = 2",
+		"invalid utf8":          "a = \"\xff\"",
+		"unterminated array":    "ACCOUNTS = [\"G",
+		"deep arrays":           "x = " + strings.Repeat("[", 10000) + strings.Repeat("]", 10000),
+		"too many accounts":     "ACCOUNTS = [" + strings.Repeat("\"G\",", maxAccounts+1) + "]",
+		"header garbage":        "[[CURRENCIES]] x",
+		"duplicate key":         "NETWORK_PASSPHRASE = \"a\"\nNETWORK_PASSPHRASE = \"b\"",
+		"dup table":             "[a]\n[a]",
+		"escape above max rune": `x = "\UFFFFFFFF"`,
+		"escape past rune":      `x = "\U00110000"`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := Parse([]byte(body)); !errors.Is(err, ErrSyntax) {
