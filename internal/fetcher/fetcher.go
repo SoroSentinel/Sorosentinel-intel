@@ -22,7 +22,9 @@ import (
 )
 
 const (
-	// MaxBodyBytes caps a response body. stellar.toml files are small. TODO(verify) against SEP-1 guidance.
+	// MaxBodyBytes caps a response body. SEP-1 v2.7.0 sets the stellar.toml
+	// maximum file size at 100KB (checked 2026-12-03), so this cap is the spec
+	// limit and not a looser one.
 	MaxBodyBytes = 100 << 10
 	// Timeout covers the whole request, including redirects and the body.
 	Timeout      = 10 * time.Second
@@ -40,13 +42,20 @@ var ErrTooLarge = errors.New("fetcher: response too large")
 type Result struct {
 	FinalURL string
 	Status   int
-	Body     []byte
+	// Header is the response header set, read-only. It is attacker-controlled:
+	// callers compare it against SEP-1 requirements and never trust it beyond
+	// that (no header value is used to build a URL or a path).
+	Header http.Header
+	Body   []byte
 }
 
 // Fetcher fetches untrusted URLs under a fixed egress policy.
 type Fetcher struct {
 	client  *http.Client
 	allowIP func(netip.Addr) bool
+	// redirectAllow narrows which redirect targets are acceptable (host
+	// policy); nil means the URL shape check alone decides.
+	redirectAllow func(from, to *url.URL) error
 	// anyPort lifts the port-443 rule and dialTo pins every connection to one
 	// address; both are set only by WithTestServer.
 	anyPort bool
@@ -70,6 +79,16 @@ func WithTestServer(dialTo string, allow func(netip.Addr) bool) Option {
 		f.anyPort = true
 		f.dialTo = dialTo
 	}
+}
+
+// WithRedirectAllow narrows redirects further than the URL shape check: fn is
+// called with the URL being left and the redirect target before the target is
+// contacted, and a non-nil error blocks the redirect with ErrBlocked. Callers
+// that must not follow a redirect off-site (a SEP-1 linter reading
+// https://DOMAIN/.well-known/stellar.toml) use this to keep the bytes they
+// analyze on the requested site.
+func WithRedirectAllow(fn func(from, to *url.URL) error) Option {
+	return func(f *Fetcher, _ *http.Transport) { f.redirectAllow = fn }
 }
 
 // New returns a Fetcher with the production policy unless options override it.
@@ -111,7 +130,17 @@ func New(opts ...Option) *Fetcher {
 			if len(via) >= maxRedirects {
 				return fmt.Errorf("%w: too many redirects", ErrBlocked)
 			}
-			return checkURL(req.URL)
+			if err := checkURL(req.URL); err != nil {
+				return err
+			}
+			if f.redirectAllow != nil {
+				if err := f.redirectAllow(via[len(via)-1].URL, req.URL); err != nil {
+					// Two %w so callers can match both the fetcher's block and
+					// their own policy error.
+					return fmt.Errorf("%w: %w", ErrBlocked, err)
+				}
+			}
+			return nil
 		},
 	}
 	return f
@@ -153,7 +182,7 @@ func (f *Fetcher) Get(ctx context.Context, rawURL string) (Result, error) {
 	if len(body) > MaxBodyBytes {
 		return Result{}, ErrTooLarge
 	}
-	return Result{FinalURL: resp.Request.URL.String(), Status: resp.StatusCode, Body: body}, nil
+	return Result{FinalURL: resp.Request.URL.String(), Status: resp.StatusCode, Header: resp.Header, Body: body}, nil
 }
 
 // checkURL allows only https URLs with a DNS host name: no userinfo, no IP
