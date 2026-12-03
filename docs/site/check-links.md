@@ -30,10 +30,11 @@ https://sorosentinel.github.io/Sorosentinel-guard/#tx=<URL-encoded envelope or w
 
 ## Building a link
 
-From a terminal:
+From a terminal, after installing the CLI from its GitHub release:
 
 ```bash
-npx sorosentinel link -f tx.txt --network public
+npm install -g https://github.com/SoroSentinel/Sorosentinel-guard/releases/latest/download/sorosentinel.tgz
+sorosentinel link -f tx.txt --network public
 ```
 
 From JavaScript, without any library:
@@ -48,9 +49,9 @@ anything else from the user's session.
 
 Guard's source also has `checkUrl()` (`packages/cli/src/link.ts`). It reduces
 JSON input to its envelope, refuses a custom network passphrase (a link can't
-express one), and throws on anything `check` would refuse. The npm package
-ships only the command-line tools, so `checkUrl()` is not importable from
-`sorosentinel` yet. The
+express one), and throws on anything `check` would refuse. The released
+package ships only the command-line tools, so `checkUrl()` is not importable
+from it yet. The
 [playground README](https://github.com/SoroSentinel/Sorosentinel-guard/tree/main/packages/playground#check-in-sorosentinel-links)
 has a badge plus copy-paste Markdown and HTML.
 
