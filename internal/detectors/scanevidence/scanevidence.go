@@ -284,6 +284,20 @@ type IngestResult struct {
 	VerdictChanged bool
 }
 
+// ContractIngestResult summarizes the stored evidence and recomputed verdicts
+// for both the scanned WASM hash and the deployed contract referencing it.
+type ContractIngestResult struct {
+	WasmEntityID           int64
+	WasmEvidenceID         int64
+	WasmVerdict            verdict.Verdict
+	WasmVerdictChanged     bool
+	ContractEntityID       int64
+	ContractEvidenceID     int64
+	ContractVerdict        verdict.Verdict
+	ContractVerdictChanged bool
+	WasmSHA256             string
+}
+
 // Ingest parses, validates, and stores a ScanReport, recomputing the WASM hash's verdict.
 // expectedWasmSHA256 is the hash of the WASM Intel handed to the scan job; it is
 // required, and a report about any other module is rejected.
@@ -343,6 +357,106 @@ func Ingest(
 		EvidenceID:     evID,
 		Verdict:        v,
 		VerdictChanged: changed,
+	}, nil
+}
+
+// IngestContract parses, validates, and stores a ScanReport for a deployed
+// contract and its current WASM hash. It records the latest wasm_sha256 in
+// the contract entity's attrs, appends new write-once evidence without mutating
+// prior evidence, and recomputes the contract verdict at asOf.
+func IngestContract(
+	ctx context.Context,
+	s Store,
+	contractAddr string,
+	rawReport []byte,
+	expectedWasmSHA256 string,
+	network entity.Network,
+	asOf time.Time,
+	ledgerSeq int64,
+	rs verdict.Ruleset,
+) (*ContractIngestResult, error) {
+	contractKey, err := entity.NormalizeKey(entity.Contract, contractAddr)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid contract address %q: %v", ErrInvalidReport, contractAddr, err)
+	}
+	if network != entity.Public && network != entity.Testnet {
+		return nil, fmt.Errorf("%w: invalid network %q", ErrInvalidReport, network)
+	}
+	if asOf.IsZero() {
+		return nil, fmt.Errorf("%w: as_of timestamp is required", ErrInvalidReport)
+	}
+
+	report, err := Parse(rawReport)
+	if err != nil {
+		return nil, err
+	}
+	if !sha256HexRe.MatchString(strings.ToLower(expectedWasmSHA256)) {
+		return nil, fmt.Errorf("%w: expected wasm_sha256 is required", ErrInvalidReport)
+	}
+	if err := report.VerifyWasmSHA256(expectedWasmSHA256); err != nil {
+		return nil, err
+	}
+
+	sourceID, err := s.EnsureSource(ctx, SourceName, evidence.Scan)
+	if err != nil {
+		return nil, fmt.Errorf("scanevidence: ensure source failed: %w", err)
+	}
+
+	wasmAttrs, _ := json.Marshal(map[string]any{
+		"ruleset_version": report.RulesetVersion,
+		"claimed_meta":    report.ClaimedMeta,
+	})
+	wasmEntityID, err := s.UpsertEntity(ctx, network, entity.WasmHash, report.WasmSHA256, wasmAttrs)
+	if err != nil {
+		return nil, fmt.Errorf("scanevidence: upsert wasm entity failed: %w", err)
+	}
+
+	wasmEvNew, err := ToEvidenceNew(report, rawReport, wasmEntityID, sourceID, asOf, ledgerSeq)
+	if err != nil {
+		return nil, err
+	}
+	wasmEvID, err := s.AppendEvidence(ctx, wasmEvNew)
+	if err != nil {
+		return nil, fmt.Errorf("scanevidence: append wasm evidence failed: %w", err)
+	}
+	wasmVerdict, wasmChanged, err := s.Recompute(ctx, wasmEntityID, asOf, rs)
+	if err != nil {
+		return nil, fmt.Errorf("scanevidence: recompute wasm verdict failed: %w", err)
+	}
+
+	contractAttrs, _ := json.Marshal(map[string]any{
+		"wasm_sha256":     report.WasmSHA256,
+		"ruleset_version": report.RulesetVersion,
+		"as_of":           asOf.UTC().Format(time.RFC3339Nano),
+	})
+	contractEntityID, err := s.UpsertEntity(ctx, network, entity.Contract, contractKey, contractAttrs)
+	if err != nil {
+		return nil, fmt.Errorf("scanevidence: upsert contract entity failed: %w", err)
+	}
+
+	contractEvNew, err := ToEvidenceNew(report, rawReport, contractEntityID, sourceID, asOf, ledgerSeq)
+	if err != nil {
+		return nil, err
+	}
+	contractEvID, err := s.AppendEvidence(ctx, contractEvNew)
+	if err != nil {
+		return nil, fmt.Errorf("scanevidence: append contract evidence failed: %w", err)
+	}
+	contractVerdict, contractChanged, err := s.Recompute(ctx, contractEntityID, asOf, rs)
+	if err != nil {
+		return nil, fmt.Errorf("scanevidence: recompute contract verdict failed: %w", err)
+	}
+
+	return &ContractIngestResult{
+		WasmEntityID:           wasmEntityID,
+		WasmEvidenceID:         wasmEvID,
+		WasmVerdict:            wasmVerdict,
+		WasmVerdictChanged:     wasmChanged,
+		ContractEntityID:       contractEntityID,
+		ContractEvidenceID:     contractEvID,
+		ContractVerdict:        contractVerdict,
+		ContractVerdictChanged: contractChanged,
+		WasmSHA256:             report.WasmSHA256,
 	}, nil
 }
 

@@ -1,12 +1,16 @@
 package scanevidence_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stellar/go-stellar-sdk/strkey"
 
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/detectors/scanevidence"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/entity"
@@ -288,5 +292,286 @@ func TestIngest_EndToEnd(t *testing.T) {
 	}
 	if ev.LedgerSeq != 12345 {
 		t.Errorf("wrong ledger seq: %d", ev.LedgerSeq)
+	}
+}
+
+type storedEvidence struct {
+	id  int64
+	row evidence.New
+}
+
+// upgradeStore is an in-memory scanevidence.Store that mirrors store.Postgres
+// semantics for entity attr merging, append-only evidence immutability, and
+// verdict.Decide/Apply recomputation.
+type upgradeStore struct {
+	sources     map[string]int16
+	sourceKinds map[int16]evidence.SourceKind
+	entities    map[string]int64
+	entityAttrs map[int64]map[string]any
+	evidences   []storedEvidence
+	verdicts    map[int64]verdict.Verdict
+	events      []verdict.Event
+	nextID      int64
+}
+
+func newUpgradeStore() *upgradeStore {
+	return &upgradeStore{
+		sources:     make(map[string]int16),
+		sourceKinds: make(map[int16]evidence.SourceKind),
+		entities:    make(map[string]int64),
+		entityAttrs: make(map[int64]map[string]any),
+		verdicts:    make(map[int64]verdict.Verdict),
+	}
+}
+
+func (s *upgradeStore) EnsureSource(_ context.Context, name string, kind evidence.SourceKind) (int16, error) {
+	if id, ok := s.sources[name]; ok {
+		return id, nil
+	}
+	id := int16(len(s.sources) + 1)
+	s.sources[name] = id
+	s.sourceKinds[id] = kind
+	return id, nil
+}
+
+func (s *upgradeStore) UpsertEntity(_ context.Context, network entity.Network, typ entity.Type, key string, attrs json.RawMessage) (int64, error) {
+	norm, err := entity.NormalizeKey(typ, key)
+	if err != nil {
+		return 0, err
+	}
+	k := string(network) + "|" + string(typ) + "|" + norm
+	id, ok := s.entities[k]
+	if !ok {
+		s.nextID++
+		id = s.nextID
+		s.entities[k] = id
+		s.entityAttrs[id] = make(map[string]any)
+	}
+	if len(attrs) > 0 {
+		var patch map[string]any
+		if err := json.Unmarshal(attrs, &patch); err != nil {
+			return 0, err
+		}
+		for pk, pv := range patch {
+			s.entityAttrs[id][pk] = pv
+		}
+	}
+	return id, nil
+}
+
+func (s *upgradeStore) AppendEvidence(_ context.Context, n evidence.New) (int64, error) {
+	if err := n.Validate(); err != nil {
+		return 0, err
+	}
+	s.nextID++
+	// Copy payload so callers cannot mutate stored evidence bytes.
+	n.Payload = slices.Clone(n.Payload)
+	s.evidences = append(s.evidences, storedEvidence{id: s.nextID, row: n})
+	return s.nextID, nil
+}
+
+func (s *upgradeStore) Recompute(_ context.Context, entityID int64, asOf time.Time, rs verdict.Ruleset) (verdict.Verdict, bool, error) {
+	var rows []evidence.Evidence
+	for _, se := range s.evidences {
+		if se.row.EntityID != entityID {
+			continue
+		}
+		rows = append(rows, evidence.Evidence{
+			ID:             se.id,
+			EntityID:       se.row.EntityID,
+			SourceKind:     s.sourceKinds[se.row.SourceID],
+			Detector:       se.row.Detector,
+			Class:          se.row.Class,
+			Category:       se.row.Category,
+			ObservedAt:     se.row.ObservedAt,
+			ExpiresAt:      se.row.ExpiresAt,
+			ConfirmedLevel: se.row.ConfirmedLevel,
+			ConfirmedBy:    se.row.ConfirmedBy,
+		})
+	}
+	d, err := verdict.Decide(rows, asOf, rs)
+	if err != nil {
+		return verdict.Verdict{}, false, err
+	}
+	var prev *verdict.Verdict
+	if v, ok := s.verdicts[entityID]; ok {
+		cp := v
+		prev = &cp
+	}
+	next, ev, changed, err := verdict.Apply(prev, entityID, d, verdict.EngineActor)
+	if err != nil {
+		return verdict.Verdict{}, false, err
+	}
+	if changed {
+		s.verdicts[entityID] = next
+		s.events = append(s.events, ev)
+	}
+	return next, changed, nil
+}
+
+func (s *upgradeStore) contractEvidences(entityID int64) []storedEvidence {
+	var out []storedEvidence
+	for _, se := range s.evidences {
+		if se.row.EntityID == entityID {
+			out = append(out, se)
+		}
+	}
+	return out
+}
+
+func TestContractUpgradeRecomputesVerdict(t *testing.T) {
+	st := newUpgradeStore()
+	contractAddr := strkey.MustEncode(strkey.VersionByteContract, bytes.Repeat([]byte{9}, 32))
+
+	const (
+		wasmV1 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+		wasmV2 = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+	)
+	reportV1 := sampleValidJSON
+	reportV2 := strings.Replace(
+		strings.Replace(
+			sampleValidJSON,
+			wasmV1,
+			wasmV2,
+			1,
+		),
+		`"code": "S-UPGRADEABLE",
+      "informational": true`,
+		`"code": "S-KNOWN-BAD-HASH",
+      "informational": false`,
+		1,
+	)
+
+	t1 := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
+	t2 := t1.Add(6 * time.Hour)
+
+	// Hostile/invalid contract address is rejected loudly without storing anything.
+	if _, err := scanevidence.IngestContract(
+		context.Background(), st, "not-a-contract", []byte(reportV1), wasmV1,
+		entity.Public, t1, 1000, verdict.V1,
+	); !errors.Is(err, scanevidence.ErrInvalidReport) {
+		t.Fatalf("bad contract address: got %v, want ErrInvalidReport", err)
+	}
+	if len(st.evidences) != 0 {
+		t.Fatalf("rejected ingest stored %d evidence rows", len(st.evidences))
+	}
+
+	// 1. Initial scan of contract with wasmV1 at t1.
+	res1, err := scanevidence.IngestContract(
+		context.Background(), st, contractAddr, []byte(reportV1), wasmV1,
+		entity.Public, t1, 1000, verdict.V1,
+	)
+	if err != nil {
+		t.Fatalf("initial IngestContract failed: %v", err)
+	}
+	if !res1.ContractVerdictChanged {
+		t.Fatal("initial contract verdict should be marked changed")
+	}
+	if res1.WasmSHA256 != wasmV1 {
+		t.Fatalf("initial WasmSHA256 = %q, want %q", res1.WasmSHA256, wasmV1)
+	}
+	if got := st.entityAttrs[res1.ContractEntityID]["wasm_sha256"]; got != wasmV1 {
+		t.Fatalf("contract attrs wasm_sha256 = %v, want %s", got, wasmV1)
+	}
+	if !res1.ContractVerdict.AsOf.Equal(t1) {
+		t.Fatalf("initial verdict as_of = %v, want %v", res1.ContractVerdict.AsOf, t1)
+	}
+
+	// Capture snapshot of first evidence row to assert immutability after upgrade.
+	evBefore := st.contractEvidences(res1.ContractEntityID)
+	if len(evBefore) != 1 {
+		t.Fatalf("expected 1 contract evidence row before upgrade, got %d", len(evBefore))
+	}
+	firstPayloadCopy := slices.Clone(evBefore[0].row.Payload)
+	firstObservedAt := evBefore[0].row.ObservedAt
+	firstLedgerSeq := evBefore[0].row.LedgerSeq
+
+	// 2. Contract upgrades bytecode to wasmV2 at t2; submit new ScanReport.
+	res2, err := scanevidence.IngestContract(
+		context.Background(), st, contractAddr, []byte(reportV2), wasmV2,
+		entity.Public, t2, 1250, verdict.V1,
+	)
+	if err != nil {
+		t.Fatalf("upgraded IngestContract failed: %v", err)
+	}
+
+	// Same contract entity, distinct WASM hash entity, new evidence ID.
+	if res2.ContractEntityID != res1.ContractEntityID {
+		t.Fatalf("contract entity id changed on upgrade: %d != %d", res2.ContractEntityID, res1.ContractEntityID)
+	}
+	if res2.WasmEntityID == res1.WasmEntityID {
+		t.Fatalf("expected distinct wasm entity id for upgraded hash, both %d", res2.WasmEntityID)
+	}
+	if res2.ContractEvidenceID == res1.ContractEvidenceID {
+		t.Fatalf("expected new evidence id on upgrade, both %d", res2.ContractEvidenceID)
+	}
+
+	// Contract attrs now record the upgraded WASM hash and latest as_of.
+	if got := st.entityAttrs[res2.ContractEntityID]["wasm_sha256"]; got != wasmV2 {
+		t.Fatalf("upgraded contract attrs wasm_sha256 = %v, want %s", got, wasmV2)
+	}
+	if res2.WasmSHA256 != wasmV2 {
+		t.Fatalf("upgraded result WasmSHA256 = %q, want %q", res2.WasmSHA256, wasmV2)
+	}
+
+	// Both evidence rows exist; previous evidence remains completely immutable.
+	evAfter := st.contractEvidences(res1.ContractEntityID)
+	if len(evAfter) != 2 {
+		t.Fatalf("expected 2 contract evidence rows after upgrade, got %d", len(evAfter))
+	}
+	if evAfter[0].id != res1.ContractEvidenceID ||
+		!bytes.Equal(evAfter[0].row.Payload, firstPayloadCopy) ||
+		!evAfter[0].row.ObservedAt.Equal(firstObservedAt) ||
+		evAfter[0].row.LedgerSeq != firstLedgerSeq {
+		t.Fatalf("previous contract evidence was mutated across upgrade")
+	}
+	repAfter1, err := scanevidence.Parse(evAfter[0].row.Payload)
+	if err != nil || repAfter1.WasmSHA256 != wasmV1 {
+		t.Fatalf("first evidence payload wasm_sha256 = %q (err=%v), want %s", repAfter1.WasmSHA256, err, wasmV1)
+	}
+	repAfter2, err := scanevidence.Parse(evAfter[1].row.Payload)
+	if err != nil || repAfter2.WasmSHA256 != wasmV2 {
+		t.Fatalf("second evidence payload wasm_sha256 = %q (err=%v), want %s", repAfter2.WasmSHA256, err, wasmV2)
+	}
+
+	// Verdict recomputed using latest as_of and both evidence rows; verdict event appended.
+	if !res2.ContractVerdictChanged {
+		t.Fatal("contract verdict should recompute and change on WASM hash upgrade")
+	}
+	if !res2.ContractVerdict.AsOf.Equal(t2) {
+		t.Fatalf("recomputed verdict as_of = %v, want %v", res2.ContractVerdict.AsOf, t2)
+	}
+	wantIDs := []int64{res1.ContractEvidenceID, res2.ContractEvidenceID}
+	if !slices.Equal(res2.ContractVerdict.EvidenceIDs, wantIDs) {
+		t.Fatalf("recomputed verdict evidence_ids = %v, want %v", res2.ContractVerdict.EvidenceIDs, wantIDs)
+	}
+
+	var contractEvents []verdict.Event
+	for _, ev := range st.events {
+		if ev.EntityID == res1.ContractEntityID {
+			contractEvents = append(contractEvents, ev)
+		}
+	}
+	if len(contractEvents) != 2 {
+		t.Fatalf("expected 2 verdict events for contract (initial + upgrade), got %d", len(contractEvents))
+	}
+	if contractEvents[1].From == nil || !contractEvents[1].From.AsOf.Equal(t1) || !contractEvents[1].To.AsOf.Equal(t2) {
+		t.Fatalf("upgrade verdict event did not transition from t1 to t2: %+v", contractEvents[1])
+	}
+
+	// Verify transformed evidence reflects upgraded report's non-informational indicator.
+	tEv1, err := scanevidence.Transform(repAfter1, entity.Public, t1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tEv2, err := scanevidence.Transform(repAfter2, entity.Public, t2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tEv1.MaxLevel != signal.Unknown || tEv2.MaxLevel != signal.Suspicious {
+		t.Fatalf("unexpected MaxLevel transition: v1=%s v2=%s", tEv1.MaxLevel, tEv2.MaxLevel)
+	}
+	if tEv1.Fingerprint() == tEv2.Fingerprint() {
+		t.Fatal("upgraded WASM scan evidence must have a distinct fingerprint")
 	}
 }

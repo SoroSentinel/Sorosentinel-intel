@@ -6,7 +6,12 @@
 package detectors
 
 import (
+	"cmp"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/signal"
@@ -80,4 +85,72 @@ func (e Evidence) Fact(name string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// Fingerprint returns a deterministic SHA-256 hex digest of the evidence's
+// material fields (detector, class, category, entity, max_level, canonicalized
+// facts, and artifact identities). Timestamps (ObservedAt and ArtifactRef.FetchedAt)
+// are excluded so re-running a detector on identical inputs produces the same
+// fingerprint for deduplication and suppression.
+func (e Evidence) Fingerprint() string {
+	type canonicalArtifact struct {
+		Kind   string `json:"kind"`
+		URL    string `json:"url,omitempty"`
+		SHA256 string `json:"sha256"`
+	}
+	type canonicalEvidence struct {
+		Detector  string              `json:"detector"`
+		Class     string              `json:"evidence_class"`
+		Category  string              `json:"category"`
+		Entity    string              `json:"entity"`
+		MaxLevel  signal.Internal     `json:"max_level"`
+		Facts     []Fact              `json:"facts"`
+		Artifacts []canonicalArtifact `json:"artifacts,omitempty"`
+	}
+
+	facts := make([]Fact, len(e.Facts))
+	copy(facts, e.Facts)
+	slices.SortFunc(facts, func(a, b Fact) int {
+		if c := cmp.Compare(a.Name, b.Name); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Value, b.Value)
+	})
+
+	var artifacts []canonicalArtifact
+	if len(e.Artifacts) > 0 {
+		artifacts = make([]canonicalArtifact, len(e.Artifacts))
+		for i, a := range e.Artifacts {
+			artifacts[i] = canonicalArtifact{
+				Kind:   a.Kind,
+				URL:    a.URL,
+				SHA256: a.SHA256,
+			}
+		}
+		slices.SortFunc(artifacts, func(a, b canonicalArtifact) int {
+			if c := cmp.Compare(a.Kind, b.Kind); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(a.URL, b.URL); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.SHA256, b.SHA256)
+		})
+	}
+
+	b, err := json.Marshal(canonicalEvidence{
+		Detector:  e.Detector,
+		Class:     e.Class,
+		Category:  e.Category,
+		Entity:    e.Entity,
+		MaxLevel:  e.MaxLevel,
+		Facts:     facts,
+		Artifacts: artifacts,
+	})
+	if err != nil {
+		// canonicalEvidence contains only strings and slices of structs of strings.
+		panic(fmt.Sprintf("detectors: marshal canonical evidence: %v", err))
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }

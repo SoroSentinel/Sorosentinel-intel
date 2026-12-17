@@ -1,13 +1,17 @@
 package assetlookalike
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stellar/go-stellar-sdk/strkey"
 
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/detectors"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/entity"
@@ -251,4 +255,155 @@ func summarize(ev []detectors.Evidence) []string {
 		out = append(out, code+"/"+m)
 	}
 	return out
+}
+
+func validStrKey(b byte) string {
+	return strkey.MustEncode(strkey.VersionByteAccountID, bytes.Repeat([]byte{b}, 32))
+}
+
+func TestReferenceAssetsValidation(t *testing.T) {
+	issuerA := validStrKey(1)
+	issuerB := validStrKey(2)
+	contractAddr := strkey.MustEncode(strkey.VersionByteContract, bytes.Repeat([]byte{3}, 32))
+	// Shape-valid G-address with an invalid CRC16 checksum.
+	badChecksum := acct("BADCHECKSUM")
+
+	dir := t.TempDir()
+	writeFile := func(name, content string) string {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	t.Run("committed testnet reference file loads", func(t *testing.T) {
+		ref, err := LoadReference(filepath.Join("..", "..", "..", "config", "reference-assets.testnet.json"))
+		if err != nil {
+			t.Fatalf("LoadReference(testnet): %v", err)
+		}
+		ev, err := ref.Detect(entity.Testnet, "USDC:"+issuerA, asOf)
+		if err != nil || len(ev) != 1 {
+			t.Fatalf("expected testnet USDC lookalike detection, got ev=%v err=%v", ev, err)
+		}
+	})
+
+	t.Run("valid multi-issuer config file", func(t *testing.T) {
+		p := writeFile("valid.json", `{"USDC":["`+issuerA+`"],"EURC":["`+issuerA+`","`+issuerB+`"],"XLM":[]}`)
+		ref, err := LoadReference(p)
+		if err != nil {
+			t.Fatalf("LoadReference(valid): %v", err)
+		}
+		if ev, err := ref.Detect(entity.Public, "EURC:"+issuerB, asOf); err != nil || len(ev) != 0 {
+			t.Fatalf("known issuer should not fire: ev=%v err=%v", ev, err)
+		}
+		if ev, err := ref.Detect(entity.Public, "USDC:"+issuerB, asOf); err != nil || len(ev) != 1 {
+			t.Fatalf("unknown issuer should fire: ev=%v err=%v", ev, err)
+		}
+	})
+
+	invalidCases := []struct {
+		name    string
+		body    string
+		wantSub string
+	}{
+		{
+			name:    "empty file",
+			body:    ``,
+			wantSub: "empty",
+		},
+		{
+			name:    "empty object",
+			body:    `{}`,
+			wantSub: "0 codes",
+		},
+		{
+			name:    "non-object array",
+			body:    `["USDC"]`,
+			wantSub: "must be an object",
+		},
+		{
+			name:    "empty asset code",
+			body:    `{"":["` + issuerA + `"]}`,
+			wantSub: "empty asset code",
+		},
+		{
+			name:    "asset code longer than 12 chars",
+			body:    `{"ABCDEFGHIJKLM":["` + issuerA + `"]}`,
+			wantSub: "invalid asset code",
+		},
+		{
+			name:    "asset code with space",
+			body:    `{"US DC":["` + issuerA + `"]}`,
+			wantSub: "invalid asset code",
+		},
+		{
+			name:    "asset code with non-ASCII character",
+			body:    `{"UЅDC":["` + issuerA + `"]}`,
+			wantSub: "invalid asset code",
+		},
+		{
+			name:    "malformed short G-address",
+			body:    `{"USDC":["GABC"]}`,
+			wantSub: "invalid StrKey issuer",
+		},
+		{
+			name:    "bad StrKey CRC16 checksum",
+			body:    `{"USDC":["` + badChecksum + `"]}`,
+			wantSub: "invalid StrKey issuer",
+		},
+		{
+			name:    "lowercase G-address",
+			body:    `{"USDC":["` + strings.ToLower(issuerA) + `"]}`,
+			wantSub: "invalid StrKey issuer",
+		},
+		{
+			name:    "contract C-address instead of G-address",
+			body:    `{"USDC":["` + contractAddr + `"]}`,
+			wantSub: "invalid StrKey issuer",
+		},
+		{
+			name:    "duplicate (code, issuer) entry",
+			body:    `{"USDC":["` + issuerA + `","` + issuerA + `"]}`,
+			wantSub: "duplicate (code, issuer)",
+		},
+		{
+			name:    "duplicate JSON asset code key",
+			body:    `{"USDC":["` + issuerA + `"],"USDC":["` + issuerB + `"]}`,
+			wantSub: "duplicate asset code",
+		},
+		{
+			name:    "non-array issuers value",
+			body:    `{"USDC":"` + issuerA + `"}`,
+			wantSub: "array of strings",
+		},
+		{
+			name:    "trailing data",
+			body:    `{"XLM":[]} {}`,
+			wantSub: "trailing data",
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := writeFile(strings.ReplaceAll(tc.name, " ", "_")+".json", tc.body)
+			ref, err := LoadReference(p)
+			if ref != nil {
+				t.Fatalf("expected nil reference, got %+v", ref)
+			}
+			if !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("got err=%v, want ErrInvalidInput", err)
+			}
+			if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Errorf("error %q does not contain %q", err.Error(), tc.wantSub)
+			}
+		})
+	}
+
+	t.Run("missing file returns error", func(t *testing.T) {
+		if _, err := LoadReference(filepath.Join(dir, "does-not-exist.json")); err == nil {
+			t.Fatal("expected error for missing file")
+		}
+	})
 }

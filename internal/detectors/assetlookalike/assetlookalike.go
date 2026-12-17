@@ -13,12 +13,18 @@
 package assetlookalike
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/stellar/go-stellar-sdk/strkey"
 
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/detectors"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/entity"
@@ -35,6 +41,8 @@ const (
 	minAffixBase = 3
 	// maxReferenceCodes bounds the reference set.
 	maxReferenceCodes = 10000
+	// maxReferenceFileBytes caps the reviewed reference JSON file size.
+	maxReferenceFileBytes = 1 << 20
 )
 
 // Match kinds, recorded in the "match" fact.
@@ -58,6 +66,88 @@ type refEntry struct {
 type Reference struct {
 	entries []refEntry // sorted by code
 	byCode  map[string]int
+}
+
+// LoadReference reads and validates a reference-asset JSON file
+// (config/reference-assets.<network>.json): a JSON object mapping each
+// reference asset code (1-12 ASCII alphanumerics) to its known Ed25519 G...
+// StrKey issuers, e.g. {"USDC": ["G..."], "XLM": []}.
+// Malformed G-addresses, invalid/empty codes, duplicate codes or (code, issuer)
+// entries, unknown shapes, oversized files and trailing data fail fast.
+func LoadReference(path string) (*Reference, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, maxReferenceFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > maxReferenceFileBytes {
+		return nil, fmt.Errorf("%w: reference file exceeds %d bytes", ErrInvalidInput, maxReferenceFileBytes)
+	}
+	return ParseReferenceJSON(b)
+}
+
+// ParseReferenceJSON parses and validates reference-assets JSON bytes.
+func ParseReferenceJSON(b []byte) (*Reference, error) {
+	if len(b) == 0 {
+		return nil, fmt.Errorf("%w: empty reference JSON", ErrInvalidInput)
+	}
+	if len(b) > maxReferenceFileBytes {
+		return nil, fmt.Errorf("%w: reference JSON exceeds %d bytes", ErrInvalidInput, maxReferenceFileBytes)
+	}
+	d := json.NewDecoder(bytes.NewReader(b))
+	t, err := d.Token()
+	if err != nil || t != json.Delim('{') {
+		return nil, fmt.Errorf("%w: reference JSON must be an object", ErrInvalidInput)
+	}
+	set := map[string][]string{}
+	for d.More() {
+		tok, err := d.Token()
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid reference JSON key: %v", ErrInvalidInput, err)
+		}
+		code, ok := tok.(string)
+		if !ok {
+			return nil, fmt.Errorf("%w: reference JSON key must be a string", ErrInvalidInput)
+		}
+		if code == "" {
+			return nil, fmt.Errorf("%w: empty asset code", ErrInvalidInput)
+		}
+		if !validCode(code) {
+			return nil, fmt.Errorf("%w: invalid asset code %q (must be 1-12 ASCII alphanumeric characters)", ErrInvalidInput, code)
+		}
+		if _, dup := set[code]; dup {
+			return nil, fmt.Errorf("%w: duplicate asset code %q", ErrInvalidInput, code)
+		}
+		var issuers []string
+		if err := d.Decode(&issuers); err != nil {
+			return nil, fmt.Errorf("%w: code %q: issuers must be an array of strings", ErrInvalidInput, code)
+		}
+		if issuers == nil {
+			issuers = []string{}
+		}
+		seen := make(map[string]bool, len(issuers))
+		for _, iss := range issuers {
+			if !strkey.IsValidEd25519PublicKey(iss) {
+				return nil, fmt.Errorf("%w: code %q: invalid StrKey issuer %q", ErrInvalidInput, code, iss)
+			}
+			if seen[iss] {
+				return nil, fmt.Errorf("%w: duplicate (code, issuer) entry (%s, %s)", ErrInvalidInput, code, iss)
+			}
+			seen[iss] = true
+		}
+		set[code] = issuers
+	}
+	if _, err := d.Token(); err != nil {
+		return nil, fmt.Errorf("%w: malformed reference JSON: %v", ErrInvalidInput, err)
+	}
+	if _, err := d.Token(); err != io.EOF {
+		return nil, fmt.Errorf("%w: trailing data after reference JSON", ErrInvalidInput)
+	}
+	return NewReference(set)
 }
 
 // NewReference validates codes and issuers. An empty issuer set is allowed
