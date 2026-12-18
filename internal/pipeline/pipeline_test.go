@@ -414,3 +414,45 @@ func TestPipelinePartialDetectorFailureIsolation(t *testing.T) {
 		t.Fatalf("expected structured ERROR log for homedomain timeout, got:\n%s", logBuf.String())
 	}
 }
+
+// TestPipelineLazyEntityCreation checks ARCHITECTURE §4.1 lazy creation: a
+// ledger with no detector signal (reference and unrelated trustlines, a
+// home_domain change on an issuer with no evidence) writes no entity rows,
+// and a ledger that triggers a detector writes the entity together with its
+// evidence and verdict.
+func TestPipelineLazyEntityCreation(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	clean := facts(100, []xdrcompat.Asset{
+		{Code: "USDC", Issuer: refIssuer},
+		{Code: "ABC", Issuer: otherIssu},
+	}, xdrcompat.HomeDomain{Account: otherIssu, Domain: "example.org"})
+	if err := h.p.Ledger(ctx, clean); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.st.entities) != 0 || len(h.st.rows) != 0 || len(h.st.verdicts) != 0 || len(h.st.events) != 0 {
+		t.Fatalf("clean ledger: entities=%d rows=%d verdicts=%d events=%d; want all 0",
+			len(h.st.entities), len(h.st.rows), len(h.st.verdicts), len(h.st.events))
+	}
+
+	if err := h.p.Ledger(ctx, facts(101, usdc(lookIssuer))); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.st.entities) != 1 {
+		t.Fatalf("flagged ledger: entities = %d, want 1", len(h.st.entities))
+	}
+	id := h.st.entities[string(entity.Testnet)+"|"+string(entity.Asset)+"|USDC:"+lookIssuer]
+	if id == 0 {
+		t.Fatalf("entity for USDC:%s missing: %v", lookIssuer, h.st.entities)
+	}
+	if n := len(h.st.evidenceFor(id)); n != 1 {
+		t.Errorf("evidence rows for the entity = %d, want 1", n)
+	}
+	v := h.st.verdicts[id]
+	if v == nil || v.Level != signal.Suspicious || len(v.EvidenceIDs) != 1 {
+		t.Errorf("verdict = %+v, want suspicious on the stored evidence", v)
+	}
+	if len(h.st.events) != 1 {
+		t.Errorf("verdict events = %d, want 1", len(h.st.events))
+	}
+}

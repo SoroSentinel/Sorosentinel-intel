@@ -189,3 +189,70 @@ func TestEndToEndReferenceIssuerProducesNoEntry(t *testing.T) {
 		t.Fatalf("entries = %v for the reference issuer", s.Entries)
 	}
 }
+
+// TestPipelineSACLinkPropagation checks ARCHITECTURE §17 HQ1/T3: a classic
+// asset flagged by the pipeline and its Stellar Asset Contract, once linked
+// with sac_of, return the same verdict and evidence from either identity,
+// and both appear in the snapshot set. An unlinked contract is unaffected.
+func TestPipelineSACLinkPropagation(t *testing.T) {
+	_, st := runE2E(t, [][3]any{{byte(3), "USDC", byte(2)}})
+	ctx := context.Background()
+	assetKey := "USDC:" + lookIssuer
+	assetID, err := st.UpsertEntity(ctx, entity.Testnet, entity.Asset, assetKey, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sacKey, otherKey := xdrtest.Contract(10), xdrtest.Contract(11)
+	sacID, err := st.UpsertEntity(ctx, entity.Testnet, entity.Contract, sacKey, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertEntity(ctx, entity.Testnet, entity.Contract, otherKey, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.LinkSAC(ctx, sacID, assetID); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := st.LookupEntities(ctx, []store.LookupKey{
+		{Network: entity.Testnet, Type: entity.Asset, Key: assetKey},
+		{Network: entity.Testnet, Type: entity.Contract, Key: sacKey},
+		{Network: entity.Testnet, Type: entity.Contract, Key: otherKey},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	asset, sac, other := res[0], res[1], res[2]
+	if asset.Verdict == nil || asset.Verdict.Level != signal.Suspicious || asset.Verdict.EntityID != assetID {
+		t.Fatalf("asset verdict = %+v", asset.Verdict)
+	}
+	if sac.Verdict == nil || sac.Verdict.ID != asset.Verdict.ID || sac.Verdict.Level != asset.Verdict.Level {
+		t.Fatalf("linked SAC verdict = %+v, want the asset's %+v", sac.Verdict, asset.Verdict)
+	}
+	if len(sac.Evidence) == 0 || len(sac.Evidence) != len(asset.Evidence) {
+		t.Fatalf("evidence: sac %d rows, asset %d rows", len(sac.Evidence), len(asset.Evidence))
+	}
+	for i := range asset.Evidence {
+		if sac.Evidence[i].ID != asset.Evidence[i].ID {
+			t.Errorf("evidence[%d]: sac %d, asset %d", i, sac.Evidence[i].ID, asset.Evidence[i].ID)
+		}
+	}
+	if other.Verdict != nil || len(other.Evidence) != 0 {
+		t.Errorf("unlinked contract got verdict %+v, %d evidence rows", other.Verdict, len(other.Evidence))
+	}
+
+	flagged, err := st.ListFlagged(ctx, entity.Testnet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := map[string]bool{}
+	for _, e := range flagged {
+		keys[string(e.Type)+"|"+e.Key] = true
+	}
+	if !keys[string(entity.Asset)+"|"+assetKey] || !keys[string(entity.Contract)+"|"+sacKey] {
+		t.Errorf("flagged = %v, want the asset and its SAC", flagged)
+	}
+	if keys[string(entity.Contract)+"|"+otherKey] {
+		t.Errorf("unlinked contract in flagged set: %v", flagged)
+	}
+}

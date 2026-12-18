@@ -4,8 +4,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -843,5 +848,56 @@ func TestDiffRulesets(t *testing.T) {
 	mismatch := ReplayCase{EntityID: 99, AsOf: at(5), Evidence: []evidence.Evidence{forEntity(lookalike(1, at(1), nil), 10)}}
 	if _, err := DiffRulesets([]ReplayCase{mismatch}, V1, vB); err == nil {
 		t.Error("entity id mismatch accepted")
+	}
+}
+
+// TestNoWallClockInVerdictLogic enforces AGENTS.md §3.7 statically: no
+// non-test file in internal/verdict may call time.Now, under any import
+// name. Rule and verdict logic take as_of as a parameter instead.
+func TestNoWallClockInVerdictLogic(t *testing.T) {
+	fset := token.NewFileSet()
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checked := 0
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		checked++
+		timeNames := map[string]bool{}
+		for _, imp := range f.Imports {
+			if imp.Path.Value != `"time"` {
+				continue
+			}
+			local := "time"
+			if imp.Name != nil {
+				local = imp.Name.Name
+			}
+			if local == "." {
+				t.Errorf("%s: dot-imports \"time\"; import it by name so the wall-clock check can see time.Now", name)
+				continue
+			}
+			timeNames[local] = true
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			sel, ok := n.(*ast.SelectorExpr)
+			if !ok || sel.Sel.Name != "Now" {
+				return true
+			}
+			if id, ok := sel.X.(*ast.Ident); ok && timeNames[id.Name] {
+				t.Errorf("%s: %s.Now is used in verdict logic; read no wall clock here, take as_of as a parameter (AGENTS.md §3.7: same evidence, as_of and ruleset must give the same verdict)",
+					fset.Position(sel.Pos()), id.Name)
+			}
+			return true
+		})
+	}
+	if checked == 0 {
+		t.Fatal("no non-test .go files found in internal/verdict")
 	}
 }
