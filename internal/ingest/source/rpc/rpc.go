@@ -15,9 +15,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -67,6 +69,8 @@ type Client struct {
 	maxBody int64
 	http    *http.Client
 	id      atomic.Uint64
+	now     func() time.Time
+	sleep   func(context.Context, time.Duration) error
 }
 
 var _ ingest.Source = (*Client)(nil)
@@ -95,7 +99,7 @@ func New(cfg Config) (*Client, error) {
 		DisableCompression:     true, // the cap applies to bytes on the wire
 	}
 	return &Client{
-		url:     u.String(),
+		url: u.String(), now: time.Now, sleep: sleepContext,
 		maxBody: cfg.MaxBodyBytes,
 		http: &http.Client{
 			Transport: transport,
@@ -132,17 +136,15 @@ func (c *Client) call(ctx context.Context, method string, params, out any) error
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url, bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", userAgent)
-	resp, err := c.http.Do(req)
+	resp, err := c.post(ctx, body)
 	if err != nil {
 		return fmt.Errorf("rpc: %s: %w", method, err)
 	}
 	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden:
+		return fmt.Errorf("%w: %w: %s: HTTP %d", ingest.ErrSourceRejected, ErrBadResponse, method, resp.StatusCode)
+	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, c.maxBody+1))
 	if err != nil {
 		return fmt.Errorf("rpc: %s: %w", method, err)
@@ -311,4 +313,60 @@ func (c *Client) HomeDomain(ctx context.Context, account string) (domain string,
 		return "", false, err
 	}
 	return d, true, nil
+}
+
+func sleepContext(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// post retries only read-only RPC calls. Rebuild the body for each attempt
+// while keeping the original JSON-RPC id and caller deadline.
+func (c *Client) post(ctx context.Context, body []byte) (*http.Response, error) {
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url, bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", userAgent)
+		resp, err := c.http.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		switch resp.StatusCode {
+		case 429, 502, 503, 504:
+		default:
+			return resp, nil
+		}
+		if attempt == 3 {
+			return resp, nil
+		}
+		// Equal jitter in the upper half of a bounded exponential window.
+		window := 200 * time.Millisecond << attempt
+		delay := window/2 + rand.N(window/2)
+		if value := resp.Header.Get("Retry-After"); value != "" {
+			if seconds, err := strconv.ParseUint(value, 10, 64); err == nil {
+				if seconds > 30 {
+					return resp, nil
+				}
+				delay = max(delay, time.Duration(seconds)*time.Second)
+			} else if at, err := http.ParseTime(value); err == nil {
+				delay = max(delay, at.Sub(c.now()))
+				if delay > 30*time.Second {
+					return resp, nil
+				}
+			}
+		}
+		resp.Body.Close()
+		if err := c.sleep(ctx, delay); err != nil {
+			return nil, err
+		}
+	}
 }

@@ -20,8 +20,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"log/slog"
+	"regexp"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 )
 
 // Alert ids. These are the values written into the `alert_id` log field, so they
@@ -428,4 +432,151 @@ func render(v any) ([]byte, error) {
 		return nil, fmt.Errorf("monitoring: render: %w", err)
 	}
 	return buf.Bytes(), nil
+}
+
+// DetectorOutcome is the bounded outcome label recorded for detector runs.
+type DetectorOutcome string
+
+const (
+	OutcomeOK          DetectorOutcome = "ok"
+	OutcomeError       DetectorOutcome = "error"
+	OutcomeTimeout     DetectorOutcome = "timeout"
+	OutcomeSSRFBlocked DetectorOutcome = "ssrf_blocked"
+)
+
+// Valid reports whether o is one of the bounded detector outcomes.
+func (o DetectorOutcome) Valid() bool {
+	switch o {
+	case OutcomeOK, OutcomeError, OutcomeTimeout, OutcomeSSRFBlocked:
+		return true
+	}
+	return false
+}
+
+// DetectorObservation records one detector invocation using strictly bounded
+// labels (detector code and outcome) plus duration. It intentionally carries no
+// user addresses, entity keys, or raw untrusted URLs.
+type DetectorObservation struct {
+	Detector string
+	Outcome  DetectorOutcome
+	Duration time.Duration
+}
+
+// DetectorObserver receives structured observations from detectors.
+type DetectorObserver interface {
+	ObserveDetector(DetectorObservation)
+}
+
+var detectorLabelRe = regexp.MustCompile(`^D-[A-Z0-9-]{1,48}$`)
+
+// sanitizeDetectorLabel bounds the detector label so untrusted or dynamic
+// values (such as URLs or addresses) can never become metric labels.
+func sanitizeDetectorLabel(detector string) string {
+	if detectorLabelRe.MatchString(detector) {
+		return detector
+	}
+	return "unknown"
+}
+
+type detectorCounterKey struct {
+	detector string
+	outcome  DetectorOutcome
+}
+
+type detectorCounterVal struct {
+	count    int64
+	duration time.Duration
+}
+
+// DetectorMetrics is a concurrency-safe recorder of detector outcome counts,
+// total durations, and optional structured slog entries.
+type DetectorMetrics struct {
+	mu       sync.RWMutex
+	counters map[detectorCounterKey]detectorCounterVal
+	log      *slog.Logger
+}
+
+// NewDetectorMetrics constructs a DetectorMetrics recorder. log may be nil if
+// only in-process counters are needed.
+func NewDetectorMetrics(log *slog.Logger) *DetectorMetrics {
+	return &DetectorMetrics{
+		counters: make(map[detectorCounterKey]detectorCounterVal),
+		log:      log,
+	}
+}
+
+// ObserveDetector increments the bounded (detector, outcome) counter, adds
+// duration, and emits a structured log line when a logger was configured.
+func (m *DetectorMetrics) ObserveDetector(obs DetectorObservation) {
+	if m == nil {
+		return
+	}
+	det := sanitizeDetectorLabel(obs.Detector)
+	outcome := obs.Outcome
+	if !outcome.Valid() {
+		outcome = OutcomeError
+	}
+	dur := obs.Duration
+	if dur < 0 {
+		dur = 0
+	}
+
+	key := detectorCounterKey{detector: det, outcome: outcome}
+	m.mu.Lock()
+	v := m.counters[key]
+	v.count++
+	v.duration += dur
+	m.counters[key] = v
+	m.mu.Unlock()
+
+	if m.log != nil {
+		m.log.Info("detector observation",
+			"detector", det,
+			"outcome", string(outcome),
+			"duration_ms", dur.Milliseconds(),
+		)
+	}
+}
+
+// Count returns the recorded count for (detector, outcome).
+func (m *DetectorMetrics) Count(detector string, outcome DetectorOutcome) int64 {
+	if m == nil {
+		return 0
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.counters[detectorCounterKey{
+		detector: sanitizeDetectorLabel(detector),
+		outcome:  outcome,
+	}].count
+}
+
+// TotalDuration returns the accumulated duration for (detector, outcome).
+func (m *DetectorMetrics) TotalDuration(detector string, outcome DetectorOutcome) time.Duration {
+	if m == nil {
+		return 0
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.counters[detectorCounterKey{
+		detector: sanitizeDetectorLabel(detector),
+		outcome:  outcome,
+	}].duration
+}
+
+// Snapshot returns a copy of all recorded counts keyed by detector and outcome.
+func (m *DetectorMetrics) Snapshot() map[string]map[DetectorOutcome]int64 {
+	out := make(map[string]map[DetectorOutcome]int64)
+	if m == nil {
+		return out
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for k, v := range m.counters {
+		if out[k.detector] == nil {
+			out[k.detector] = make(map[DetectorOutcome]int64)
+		}
+		out[k.detector][k.outcome] = v.count
+	}
+	return out
 }

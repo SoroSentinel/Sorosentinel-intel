@@ -262,3 +262,207 @@ func TestReplayStoredVerdicts(t *testing.T) {
 		}
 	}
 }
+
+func TestConsistentDoesNotOverrideConfirmedMalicious(t *testing.T) {
+	// Entity starts with look-alike + home-domain mismatch and an active
+	// human-confirmed malicious verdict.
+	mismatch := homeDomain(2, at(0))
+	mismatch.ExpiresAt = ptr(at(3))
+	baseEv := []evidence.Evidence{
+		lookalike(1, at(0), nil),
+		mismatch,
+		confirm(3, at(1), signal.Malicious),
+	}
+	d0 := mustDecide(t, baseEv, at(2))
+	v, _, changed, err := Apply(nil, 1, d0, EngineActor)
+	if err != nil || !changed || v.Status != Active || v.Level != signal.Malicious {
+		t.Fatalf("initial verdict = %+v changed=%v err=%v", v, changed, err)
+	}
+
+	// Later, the attacker publishes a matching stellar.toml: the old mismatch
+	// expires and even an automated benign/consistent domain observation cannot
+	// clear or lower the human-confirmed malicious verdict.
+	rsWithConsistentDomain := Ruleset{
+		Version:   "2026.10.2",
+		Detectors: make(map[string]DetectorRule, len(V1.Detectors)+1),
+	}
+	for k, rule := range V1.Detectors {
+		rsWithConsistentDomain.Detectors[k] = rule
+	}
+	rsWithConsistentDomain.Detectors["D-HOMEDOMAIN-CONSISTENT"] = DetectorRule{
+		Class:    evidence.ClassDomain,
+		Source:   evidence.Heuristic,
+		MaxAlone: signal.Benign,
+	}
+
+	consistentObs := evidence.Evidence{
+		ID:         4,
+		EntityID:   1,
+		SourceKind: evidence.Heuristic,
+		Detector:   "D-HOMEDOMAIN-CONSISTENT",
+		Class:      evidence.ClassDomain,
+		Category:   "home_domain_consistent",
+		ObservedAt: at(4),
+	}
+	evAfter := append(slices.Clone(baseEv), consistentObs)
+	d1, err := Decide(evAfter, at(5), rsWithConsistentDomain)
+	if err != nil {
+		t.Fatalf("Decide with consistent observation: %v", err)
+	}
+	if d1.Level != signal.Malicious || d1.RuleID != RuleHumanConfirmed || d1.NeedsReview {
+		t.Fatalf("consistent observation altered confirmed malicious decision: %+v", d1)
+	}
+	vAfter, _, _, err := Apply(&v, 1, d1, EngineActor)
+	if err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if vAfter.Status != Active || vAfter.Level != signal.Malicious {
+		t.Fatalf("verdict after consistent observation = %+v; want active malicious", vAfter)
+	}
+
+	// Spoofing a human-confirmation level on a heuristic domain row fails loud.
+	spoofed := homeDomain(5, at(4))
+	spoofed.ConfirmedLevel = signal.Benign
+	spoofed.ConfirmedBy = "attacker"
+	if _, err := Decide(append(slices.Clone(baseEv), spoofed), at(5), V1); err == nil {
+		t.Fatal("heuristic domain row carrying ConfirmedLevel=benign was accepted")
+	}
+
+	// Only explicit human revocation changes the active verdict.
+	if _, _, err := SetStatus(vAfter, Revoked, EngineActor, "auto"); err == nil {
+		t.Fatal("engine was allowed to revoke confirmed malicious verdict")
+	}
+	revoked, ev, err := SetStatus(vAfter, Revoked, "analyst-1", "explicit review revocation")
+	if err != nil {
+		t.Fatalf("human SetStatus(Revoked): %v", err)
+	}
+	if revoked.Status != Revoked || ev.From.Status != Active || ev.To.Status != Revoked || ev.Actor != "analyst-1" {
+		t.Fatalf("revoked = %+v, ev = %+v", revoked, ev)
+	}
+	pub, err := revoked.PublicSignal()
+	if err != nil || pub != signal.NoSignals {
+		t.Fatalf("revoked PublicSignal = %q, %v; want %q", pub, err, signal.NoSignals)
+	}
+}
+
+func TestDiffRulesets(t *testing.T) {
+	cloneDetectors := func(src map[string]DetectorRule) map[string]DetectorRule {
+		dst := make(map[string]DetectorRule, len(src))
+		for k, v := range src {
+			dst[k] = v
+		}
+		return dst
+	}
+	forEntity := func(ev evidence.Evidence, entityID int64) evidence.Evidence {
+		ev.EntityID = entityID
+		return ev
+	}
+	trustlineSpam := func(id, entityID int64, observed time.Time) evidence.Evidence {
+		return evidence.Evidence{
+			ID: id, EntityID: entityID, SourceKind: evidence.Heuristic,
+			Detector: evidence.DetectorTrustlineSpam, Class: evidence.ClassOnchainPattern,
+			Category: "trustline_spam", ObservedAt: observed,
+		}
+	}
+
+	// Candidate ruleset vB:
+	// - promotes D-FLAGS-RISK from informational (unknown) to suspicious
+	// - demotes D-TRUSTLINE-SPAM from suspicious to informational (unknown)
+	vB := Ruleset{
+		Version:   "2026.11.1",
+		Detectors: cloneDetectors(V1.Detectors),
+	}
+	vB.Detectors[evidence.DetectorFlagsRisk] = DetectorRule{
+		Class: evidence.ClassOnchainPattern, Source: evidence.Heuristic, MaxAlone: signal.Suspicious,
+	}
+	vB.Detectors[evidence.DetectorTrustlineSpam] = DetectorRule{
+		Class: evidence.ClassOnchainPattern, Source: evidence.Heuristic, MaxAlone: signal.Unknown, Informational: true,
+	}
+
+	// Deliberately unordered EntityIDs to verify deterministic sorted output.
+	cases := []ReplayCase{
+		// Entity 40: benign human confirmation + newer flagsRisk -> benign in V1, suspicious in vB (changed).
+		{
+			EntityID: 40,
+			AsOf:     at(5),
+			Evidence: []evidence.Evidence{
+				forEntity(confirm(1, at(1), signal.Benign), 40),
+				forEntity(flagsRisk(2, at(2)), 40),
+			},
+		},
+		// Entity 10: flagsRisk only -> unknown in V1, suspicious in vB (added).
+		{
+			EntityID: 10,
+			AsOf:     at(5),
+			Evidence: []evidence.Evidence{forEntity(flagsRisk(3, at(1)), 10)},
+		},
+		// Entity 30: lookalike only -> suspicious in both (unchanged).
+		{
+			EntityID: 30,
+			AsOf:     at(5),
+			Evidence: []evidence.Evidence{forEntity(lookalike(4, at(1), nil), 30)},
+		},
+		// Entity 20: trustlineSpam only -> suspicious in V1, unknown in vB (removed).
+		{
+			EntityID: 20,
+			AsOf:     at(5),
+			Evidence: []evidence.Evidence{trustlineSpam(5, 20, at(1))},
+		},
+	}
+
+	// Zero-diff scenario: comparing V1 against V1.
+	zero, err := DiffRulesets(cases, V1, V1)
+	if err != nil {
+		t.Fatalf("DiffRulesets(V1, V1): %v", err)
+	}
+	if zero.VersionA != V1.Version || zero.VersionB != V1.Version ||
+		zero.Evaluated != 4 || zero.Added != 0 || zero.Removed != 0 || zero.Changed != 0 || zero.Unchanged != 4 ||
+		len(zero.Diffs) != 0 {
+		t.Fatalf("zero diff = %+v", zero)
+	}
+
+	// Changed-diff scenario: V1 -> vB.
+	got, err := DiffRulesets(cases, V1, vB)
+	if err != nil {
+		t.Fatalf("DiffRulesets(V1, vB): %v", err)
+	}
+	if got.VersionA != V1.Version || got.VersionB != vB.Version ||
+		got.Evaluated != 4 || got.Added != 1 || got.Removed != 1 || got.Changed != 1 || got.Unchanged != 1 {
+		t.Fatalf("counts = %+v; want eval=4 added=1 removed=1 changed=1 unchanged=1", got)
+	}
+	wantDiffs := []EntityDiff{
+		{EntityID: 10, Kind: DiffAdded, FromLevel: signal.Unknown, ToLevel: signal.Suspicious, FromRule: RuleInformationalAll, ToRule: RuleAutomated},
+		{EntityID: 20, Kind: DiffRemoved, FromLevel: signal.Suspicious, ToLevel: signal.Unknown, FromRule: RuleAutomated, ToRule: RuleInformationalAll},
+		{EntityID: 40, Kind: DiffChanged, FromLevel: signal.Benign, ToLevel: signal.Suspicious, FromRule: RuleHumanConfirmed, ToRule: RuleHumanSuperseded},
+	}
+	if !slices.Equal(got.Diffs, wantDiffs) {
+		t.Fatalf("diffs = %+v\nwant  = %+v", got.Diffs, wantDiffs)
+	}
+
+	// Determinism: reversing input order yields identical sorted output.
+	rev := slices.Clone(cases)
+	slices.Reverse(rev)
+	gotRev, err := DiffRulesets(rev, V1, vB)
+	if err != nil {
+		t.Fatalf("DiffRulesets reversed: %v", err)
+	}
+	if !slices.Equal(got.Diffs, gotRev.Diffs) || got.Added != gotRev.Added || got.Removed != gotRev.Removed || got.Changed != gotRev.Changed {
+		t.Fatalf("input order affected diff: %+v vs %+v", got, gotRev)
+	}
+
+	// Hostile / invalid inputs fail loud.
+	if _, err := DiffRulesets(cases, Ruleset{}, vB); err == nil {
+		t.Error("invalid vA accepted")
+	}
+	if _, err := DiffRulesets(cases, V1, Ruleset{}); err == nil {
+		t.Error("invalid vB accepted")
+	}
+	dup := []ReplayCase{cases[1], cases[1]}
+	if _, err := DiffRulesets(dup, V1, vB); err == nil {
+		t.Error("duplicate entity case accepted")
+	}
+	mismatch := ReplayCase{EntityID: 99, AsOf: at(5), Evidence: []evidence.Evidence{forEntity(lookalike(1, at(1), nil), 10)}}
+	if _, err := DiffRulesets([]ReplayCase{mismatch}, V1, vB); err == nil {
+		t.Error("entity id mismatch accepted")
+	}
+}

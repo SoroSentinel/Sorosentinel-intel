@@ -124,7 +124,7 @@ non-zero on any halt, and it logs counts only, so no addresses or untrusted
 strings end up in the output. Run exactly one per network.
 
 ```sh
-go run ./cmd/intel-ingest -network testnet -start-ledger <tip minus 500> -page-size 100
+go run ./cmd/intel-ingest -network testnet -rpc-url https://soroban-testnet.stellar.org -start-ledger <tip minus 500> -page-size 100
 ```
 
 **Before the testnet upgrade** the newest ledgers are still protocol 29, so this

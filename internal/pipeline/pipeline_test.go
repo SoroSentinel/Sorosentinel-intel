@@ -1,8 +1,12 @@
 package pipeline
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -340,5 +344,73 @@ func TestAllowanceProjectionGapFailsTheLedger(t *testing.T) {
 	}
 	if err := h.p.Ledger(ctx, facts(102, nil)); !errors.Is(err, ingest.ErrGap) {
 		t.Fatalf("err = %v; want a coverage gap", err)
+	}
+}
+
+func TestPipelinePartialDetectorFailureIsolation(t *testing.T) {
+	var logBuf bytes.Buffer
+	h := newHarness(t)
+	h.p.cfg.Log = slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	ctx := context.Background()
+
+	// Seed an existing active suspicious verdict for USDC:lookIssuer in ledger 100.
+	if err := h.p.Ledger(ctx, facts(100, usdc(lookIssuer))); err != nil {
+		t.Fatalf("seed ledger 100: %v", err)
+	}
+	prior := h.st.verdictOf(entity.Testnet, "USDC:"+lookIssuer)
+	if prior == nil || prior.Status != verdict.Active || prior.Level != signal.Suspicious {
+		t.Fatalf("prior verdict = %+v; want active suspicious", prior)
+	}
+
+	// Simulate a homedomain fetcher timeout for example.org while parent ctx stays live,
+	// alongside an independent look-alike asset (XLM:otherIssu) in the same ledger batch.
+	h.fet.errs = map[string]error{tomlURL: context.DeadlineExceeded}
+	batch := facts(101,
+		[]xdrcompat.Asset{{Code: "XLM", Issuer: otherIssu}},
+		xdrcompat.HomeDomain{Account: lookIssuer, Domain: "example.org"},
+	)
+	if err := h.p.Ledger(ctx, batch); err != nil {
+		t.Fatalf("ledger 101 failed on fetcher timeout: %v", err)
+	}
+
+	// 1. Prior active verdict for USDC:lookIssuer stays intact (never wiped or downgraded to benign/consistent).
+	after := h.st.verdictOf(entity.Testnet, "USDC:"+lookIssuer)
+	if after == nil || after.Status != verdict.Active || after.Level != signal.Suspicious {
+		t.Fatalf("verdict after timeout = %+v; want active suspicious", after)
+	}
+	if pub, err := after.PublicSignal(); err != nil || pub != signal.Caution {
+		t.Fatalf("public signal after timeout = %q, %v; want %q", pub, err, signal.Caution)
+	}
+
+	// 2. Other independent detector (D-ASSET-LOOKALIKE) in the same batch still recorded evidence and verdict.
+	otherVerdict := h.st.verdictOf(entity.Testnet, "XLM:"+otherIssu)
+	if otherVerdict == nil || otherVerdict.Status != verdict.Active || otherVerdict.Level != signal.Suspicious {
+		t.Fatalf("independent asset verdict = %+v; want active suspicious", otherVerdict)
+	}
+	if n := h.st.rowsFor(assetlookalike.Code); n != 2 {
+		t.Errorf("look-alike evidence rows = %d; want 2 (seed + batch)", n)
+	}
+	if n := h.st.rowsFor(homedomain.Code); n != 1 {
+		t.Errorf("home-domain evidence rows = %d; want 1 (timeout recorded, not clean)", n)
+	}
+
+	// 3. Structured error log was emitted for the fetcher timeout.
+	var foundErrLog bool
+	for _, line := range strings.Split(strings.TrimSpace(logBuf.String()), "\n") {
+		if line == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("invalid structured log line %q: %v", line, err)
+		}
+		if rec["level"] == "ERROR" && rec["detector"] == homedomain.Code && rec["domain"] == "example.org" {
+			if errStr, _ := rec["err"].(string); strings.Contains(errStr, context.DeadlineExceeded.Error()) {
+				foundErrLog = true
+			}
+		}
+	}
+	if !foundErrLog {
+		t.Fatalf("expected structured ERROR log for homedomain timeout, got:\n%s", logBuf.String())
 	}
 }

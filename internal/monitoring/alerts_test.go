@@ -1,8 +1,10 @@
 package monitoring_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -494,4 +496,73 @@ func sourcesOf(t *testing.T, root string, skipDirs ...string) string {
 		t.Fatalf("walk %s: %v", root, err)
 	}
 	return b.String()
+}
+
+func TestDetectorMetricsCountersAndBoundedLabels(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(slog.NewJSONHandler(&buf, nil))
+	m := monitoring.NewDetectorMetrics(log)
+
+	m.ObserveDetector(monitoring.DetectorObservation{
+		Detector: "D-HOMEDOMAIN-MISMATCH",
+		Outcome:  monitoring.OutcomeOK,
+		Duration: 15 * time.Millisecond,
+	})
+	m.ObserveDetector(monitoring.DetectorObservation{
+		Detector: "D-HOMEDOMAIN-MISMATCH",
+		Outcome:  monitoring.OutcomeTimeout,
+		Duration: 250 * time.Millisecond,
+	})
+	m.ObserveDetector(monitoring.DetectorObservation{
+		Detector: "D-HOMEDOMAIN-MISMATCH",
+		Outcome:  monitoring.OutcomeSSRFBlocked,
+		Duration: 5 * time.Millisecond,
+	})
+	m.ObserveDetector(monitoring.DetectorObservation{
+		Detector: "D-HOMEDOMAIN-MISMATCH",
+		Outcome:  monitoring.OutcomeError,
+		Duration: 10 * time.Millisecond,
+	})
+	// Hostile/unbounded detector names (URLs, addresses) and invalid outcomes
+	// must collapse to bounded labels and never leak raw values.
+	untrustedURL := "https://evil.example/.well-known/stellar.toml?addr=GUSERADDRESS123"
+	m.ObserveDetector(monitoring.DetectorObservation{
+		Detector: untrustedURL,
+		Outcome:  monitoring.DetectorOutcome("GUSERADDRESS123"),
+		Duration: -5 * time.Millisecond,
+	})
+
+	if got := m.Count("D-HOMEDOMAIN-MISMATCH", monitoring.OutcomeOK); got != 1 {
+		t.Errorf("ok count = %d, want 1", got)
+	}
+	if got := m.Count("D-HOMEDOMAIN-MISMATCH", monitoring.OutcomeTimeout); got != 1 {
+		t.Errorf("timeout count = %d, want 1", got)
+	}
+	if got := m.Count("D-HOMEDOMAIN-MISMATCH", monitoring.OutcomeSSRFBlocked); got != 1 {
+		t.Errorf("ssrf_blocked count = %d, want 1", got)
+	}
+	if got := m.Count("D-HOMEDOMAIN-MISMATCH", monitoring.OutcomeError); got != 1 {
+		t.Errorf("error count = %d, want 1", got)
+	}
+	if got := m.TotalDuration("D-HOMEDOMAIN-MISMATCH", monitoring.OutcomeTimeout); got != 250*time.Millisecond {
+		t.Errorf("timeout total duration = %v, want 250ms", got)
+	}
+
+	snap := m.Snapshot()
+	if snap["unknown"][monitoring.OutcomeError] != 1 {
+		t.Errorf("unbounded detector/outcome did not map to unknown/error: %+v", snap)
+	}
+	if _, leaked := snap[untrustedURL]; leaked {
+		t.Fatalf("untrusted URL leaked as metric label: %+v", snap)
+	}
+
+	logged := buf.String()
+	if strings.Contains(logged, "evil.example") || strings.Contains(logged, "GUSERADDRESS123") {
+		t.Fatalf("unbounded URL or address leaked into structured log: %s", logged)
+	}
+	for _, want := range []string{`"detector":"D-HOMEDOMAIN-MISMATCH"`, `"outcome":"ok"`, `"outcome":"timeout"`, `"outcome":"ssrf_blocked"`, `"duration_ms":250`} {
+		if !strings.Contains(logged, want) {
+			t.Errorf("structured log missing %s:\n%s", want, logged)
+		}
+	}
 }

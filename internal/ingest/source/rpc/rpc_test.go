@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
+
+	"github.com/SoroSentinel/Sorosentinel-intel/internal/ingest"
 	"strings"
 	"testing"
 	"time"
@@ -143,6 +146,7 @@ func TestHTTPFailures(t *testing.T) {
 		c := serve(t, Config{}, func(w http.ResponseWriter, _ request, _ map[string]any) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 		})
+		c.sleep = func(context.Context, time.Duration) error { return nil }
 		if _, err := c.Range(context.Background()); !errors.Is(err, ErrBadResponse) {
 			t.Fatalf("err = %v", err)
 		}
@@ -192,5 +196,58 @@ func TestLimitBounds(t *testing.T) {
 		if _, err := c.Ledgers(context.Background(), 1, l); err == nil {
 			t.Errorf("limit %d accepted", l)
 		}
+	}
+}
+
+func TestRPCBackoffAndRetryAfter(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	var calls atomic.Int32
+	c := serve(t, Config{}, func(w http.ResponseWriter, req request, _ map[string]any) {
+		switch calls.Add(1) {
+		case 1:
+			w.Header().Set("Retry-After", "2")
+			w.WriteHeader(429)
+		case 2:
+			w.Header().Set("Retry-After", now.Add(4*time.Second).Format(http.TimeFormat))
+			w.WriteHeader(502)
+		case 3:
+			w.WriteHeader(503)
+		default:
+			reply(w, req.ID, `{"passphrase":"test"}`)
+		}
+	})
+	c.now = func() time.Time { return now }
+	var waits []time.Duration
+	c.sleep = func(_ context.Context, d time.Duration) error { waits = append(waits, d); return nil }
+	if got, err := c.NetworkPassphrase(t.Context()); err != nil || got != "test" {
+		t.Fatalf("result %q: %v", got, err)
+	}
+	if len(waits) != 3 || waits[0] != 2*time.Second || waits[1] != 4*time.Second || waits[2] < 400*time.Millisecond || waits[2] >= 800*time.Millisecond {
+		t.Fatalf("delays %v", waits)
+	}
+	for _, status := range []int{400, 401, 403, 504} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			c := serve(t, Config{}, func(w http.ResponseWriter, _ request, _ map[string]any) { w.WriteHeader(status) })
+			retries := 0
+			c.sleep = func(_ context.Context, d time.Duration) error {
+				floor := 100 * time.Millisecond << retries
+				if d < floor || d >= 2*floor {
+					t.Fatalf("delay %v outside window %v", d, floor)
+				}
+				retries++
+				return nil
+			}
+			_, err := c.NetworkPassphrase(t.Context())
+			want := 0
+			if status == 504 {
+				want = 3
+			}
+			if status != 504 && !ingest.IsHalt(err) {
+				t.Fatalf("worker would retry %d: %v", status, err)
+			}
+			if !errors.Is(err, ErrBadResponse) || retries != want {
+				t.Fatalf("retries=%d err=%v", retries, err)
+			}
+		})
 	}
 }

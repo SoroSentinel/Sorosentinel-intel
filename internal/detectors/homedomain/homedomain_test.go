@@ -1,19 +1,24 @@
 package homedomain
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/detectors"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/entity"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/fetcher"
+	"github.com/SoroSentinel/Sorosentinel-intel/internal/monitoring"
 )
 
 const (
@@ -534,5 +539,316 @@ func TestCorpus(t *testing.T) {
 		if !used[filepath.Base(f)] {
 			t.Errorf("fixture %s has no labeled case", filepath.Base(f))
 		}
+	}
+}
+
+func TestHomeDomainOutcomeMetrics(t *testing.T) {
+	var logBuf bytes.Buffer
+	metrics := monitoring.NewDetectorMetrics(slog.New(slog.NewJSONHandler(&logBuf, nil)))
+
+	// Success (listed asset) -> ok
+	okBody := fmt.Appendf(nil, "[[CURRENCIES]]\ncode=\"USDC\"\nissuer=\"%s\"\n", issuer)
+	inOK := okInput(okBody)
+	inOK.Observer = metrics
+	if _, err := Detect(inOK); err != nil {
+		t.Fatalf("ok Detect: %v", err)
+	}
+
+	// Success (valid TOML, asset not listed) -> ok
+	notListed := okInput([]byte("[[CURRENCIES]]\ncode=\"EURC\"\nissuer=\"" + issuer + "\"\n"))
+	notListed.Observer = metrics
+	if _, err := Detect(notListed); err != nil {
+		t.Fatalf("not-listed Detect: %v", err)
+	}
+
+	// Timeout -> timeout
+	inTimeout := okInput(nil)
+	inTimeout.Fetch.Err = fmt.Errorf("fetch: %w", context.DeadlineExceeded)
+	inTimeout.Observer = metrics
+	if _, err := Detect(inTimeout); err != nil {
+		t.Fatalf("timeout Detect: %v", err)
+	}
+
+	// SSRF refusal -> ssrf_blocked
+	inSSRF := okInput(nil)
+	inSSRF.HomeDomain = "127.0.0.1"
+	inSSRF.Fetch = Fetch{
+		URL:       "https://127.0.0.1/.well-known/stellar.toml",
+		Err:       fetcher.ErrBlocked,
+		FetchedAt: fetchedAt,
+	}
+	inSSRF.Observer = metrics
+	if _, err := Detect(inSSRF); err != nil {
+		t.Fatalf("ssrf Detect: %v", err)
+	}
+
+	// Other fetch/parse failure -> error
+	inErr := okInput(nil)
+	inErr.Fetch.Status = 500
+	inErr.Observer = metrics
+	if _, err := Detect(inErr); err != nil {
+		t.Fatalf("http 500 Detect: %v", err)
+	}
+
+	if got := metrics.Count(Code, monitoring.OutcomeOK); got != 2 {
+		t.Errorf("ok count = %d, want 2", got)
+	}
+	if got := metrics.Count(Code, monitoring.OutcomeTimeout); got != 1 {
+		t.Errorf("timeout count = %d, want 1", got)
+	}
+	if got := metrics.Count(Code, monitoring.OutcomeSSRFBlocked); got != 1 {
+		t.Errorf("ssrf_blocked count = %d, want 1", got)
+	}
+	if got := metrics.Count(Code, monitoring.OutcomeError); got != 1 {
+		t.Errorf("error count = %d, want 1", got)
+	}
+
+	// Structured logs must never contain issuer addresses or raw URLs.
+	logged := logBuf.String()
+	for _, forbidden := range []string{issuer, tomlURL, "127.0.0.1", "issuer.example"} {
+		if strings.Contains(logged, forbidden) {
+			t.Errorf("unbounded value %q leaked into detector metric logs:\n%s", forbidden, logged)
+		}
+	}
+}
+
+func TestDomainLookalikeIDNPrototype(t *testing.T) {
+	ref, err := NewDomainReference([]string{"stellar.org", "circle.com", "lobster.co"})
+	if err != nil {
+		t.Fatalf("NewDomainReference: %v", err)
+	}
+
+	t.Run("skeleton normalizes ASCII and punycode confusables", func(t *testing.T) {
+		stellarSkel, err := DomainSkeleton("stellar.org")
+		if err != nil {
+			t.Fatalf("DomainSkeleton(stellar.org): %v", err)
+		}
+		for _, variant := range []string{
+			"STELLAR.ORG.",
+			"ste11ar.org",
+			"5tellar.org",
+			"stella1.org", // different skeleton (r != i), checked below
+		} {
+			got, err := DomainSkeleton(variant)
+			if err != nil {
+				t.Fatalf("DomainSkeleton(%q): %v", variant, err)
+			}
+			if variant == "stella1.org" {
+				if got == stellarSkel {
+					t.Errorf("stella1.org should not equal stellar.org skeleton %q", stellarSkel)
+				}
+				continue
+			}
+			if got != stellarSkel {
+				t.Errorf("DomainSkeleton(%q) = %q, want %q", variant, got, stellarSkel)
+			}
+		}
+
+		// Punycode A-labels for stеllar.org (Cyrillic е U+0435) and exämple.com (Latin ä U+00E4).
+		for _, tc := range []struct {
+			puny string
+			want string
+		}{
+			{"xn--stllar-4of.org", stellarSkel},
+			{"XN--STLLAR-4OF.ORG.", stellarSkel},
+			{"xn--exmple-cua.com", "exampie.com"},
+			{"xn--pple-43d.com", "appie.com"},
+		} {
+			got, err := DomainSkeleton(tc.puny)
+			if err != nil {
+				t.Fatalf("DomainSkeleton(%q): %v", tc.puny, err)
+			}
+			if got != tc.want {
+				t.Errorf("DomainSkeleton(%q) = %q, want %q", tc.puny, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("benign subdomains, punycode lookalikes, and subdomain impersonation", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			candidate string
+			wantRef   string
+			wantKind  string
+		}{
+			{name: "exact reference domain", candidate: "stellar.org"},
+			{name: "benign single subdomain", candidate: "api.stellar.org"},
+			{name: "benign nested subdomain", candidate: "horizon.v2.stellar.org"},
+			{name: "benign uppercase trailing dot subdomain", candidate: "WWW.STELLAR.ORG."},
+			{name: "unrelated domain", candidate: "example.com"},
+			{name: "ASCII confusable domain", candidate: "ste11ar.org", wantRef: "stellar.org", wantKind: DomainMatchConfusable},
+			{name: "ASCII confusable with subdomain", candidate: "app.ste11ar.org", wantRef: "stellar.org", wantKind: DomainMatchConfusable},
+			{name: "punycode Cyrillic lookalike", candidate: "xn--stllar-4of.org", wantRef: "stellar.org", wantKind: DomainMatchConfusable},
+			{name: "punycode lookalike with subdomain", candidate: "wallet.xn--stllar-4of.org", wantRef: "stellar.org", wantKind: DomainMatchConfusable},
+			{name: "raw Unicode Cyrillic lookalike", candidate: "stеllar.org", wantRef: "stellar.org", wantKind: DomainMatchConfusable},
+			{name: "subdomain impersonation direct", candidate: "stellar.org.attacker.tld", wantRef: "stellar.org", wantKind: DomainMatchSubdomainImpersonation},
+			{name: "subdomain impersonation nested", candidate: "login.stellar.org.attacker.tld", wantRef: "stellar.org", wantKind: DomainMatchSubdomainImpersonation},
+			{name: "subdomain impersonation punycode", candidate: "xn--stllar-4of.org.attacker.tld", wantRef: "stellar.org", wantKind: DomainMatchSubdomainImpersonation},
+			{name: "subdomain impersonation hyphenated", candidate: "stellar-org.attacker.tld", wantRef: "stellar.org", wantKind: DomainMatchSubdomainImpersonation},
+			{name: "digraph confusable rn->m", candidate: "circle.corn", wantRef: "circle.com", wantKind: DomainMatchConfusable},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				matches, err := ref.MatchDomain(tc.candidate)
+				if err != nil {
+					t.Fatalf("MatchDomain(%q): %v", tc.candidate, err)
+				}
+				if tc.wantRef == "" {
+					if len(matches) != 0 {
+						t.Fatalf("MatchDomain(%q) = %+v, want no matches", tc.candidate, matches)
+					}
+					return
+				}
+				if len(matches) != 1 {
+					t.Fatalf("MatchDomain(%q) got %d matches %+v, want 1", tc.candidate, len(matches), matches)
+				}
+				m := matches[0]
+				if m.Detector != DomainLookalikeCode || m.ReferenceDomain != tc.wantRef || m.Kind != tc.wantKind {
+					t.Fatalf("MatchDomain(%q) = %+v, want ref=%q kind=%q", tc.candidate, m, tc.wantRef, tc.wantKind)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects malformed punycode and unsafe domains", func(t *testing.T) {
+		for _, bad := range []string{
+			"",
+			"localhost",
+			"xn--.org",
+			"xn--a-.org",
+			"xn--9999999999999999999999.org",
+			"xn--abc9.org",
+			"stellar.org..",
+			"st\u202eellar.org",
+			strings.Repeat("a", 64) + ".org",
+		} {
+			if _, err := ref.MatchDomain(bad); !errors.Is(err, ErrInvalidInput) {
+				t.Errorf("MatchDomain(%q): got %v, want ErrInvalidInput", bad, err)
+			}
+		}
+	})
+}
+
+func TestDetectorsConcurrentRaceFree(t *testing.T) {
+	t.Parallel()
+
+	const workers = 50
+	const iters = 10
+
+	metrics := monitoring.NewDetectorMetrics(nil)
+	domRef, err := NewDomainReference([]string{"stellar.org", "circle.com"})
+	if err != nil {
+		t.Fatalf("NewDomainReference: %v", err)
+	}
+
+	okBody := fmt.Appendf(nil, "[[CURRENCIES]]\ncode=\"USDC\"\nissuer=\"%s\"\n", issuer)
+	mismatchBody := []byte("[[CURRENCIES]]\ncode=\"EURC\"\nissuer=\"" + issuer + "\"\n")
+
+	inputs := []Input{
+		func() Input {
+			in := okInput(okBody)
+			in.Observer = metrics
+			return in
+		}(),
+		func() Input {
+			in := okInput(mismatchBody)
+			in.Observer = metrics
+			return in
+		}(),
+		func() Input {
+			in := okInput(nil)
+			in.Fetch.Err = fmt.Errorf("fetch: %w", context.DeadlineExceeded)
+			in.Observer = metrics
+			return in
+		}(),
+		func() Input {
+			in := okInput(nil)
+			in.HomeDomain = "127.0.0.1"
+			in.Fetch = Fetch{URL: "https://127.0.0.1/.well-known/stellar.toml", Err: fetcher.ErrBlocked, FetchedAt: fetchedAt}
+			in.Observer = metrics
+			return in
+		}(),
+	}
+
+	domains := []string{
+		"api.stellar.org",
+		"ste11ar.org",
+		"xn--stllar-4of.org",
+		"stellar.org.attacker.tld",
+		"example.com",
+	}
+
+	// Sequential baseline (without observer so counts only measure concurrent run).
+	wantResults := make([]Result, len(inputs))
+	for i, in := range inputs {
+		seqIn := in
+		seqIn.Observer = nil
+		res, err := Detect(seqIn)
+		if err != nil {
+			t.Fatalf("sequential Detect[%d]: %v", i, err)
+		}
+		wantResults[i] = res
+	}
+	wantMatches := make([][]DomainLookalikeMatch, len(domains))
+	for i, d := range domains {
+		m, err := domRef.MatchDomain(d)
+		if err != nil {
+			t.Fatalf("sequential MatchDomain(%q): %v", d, err)
+		}
+		wantMatches[i] = m
+	}
+
+	start := make(chan struct{})
+	errCh := make(chan error, workers)
+	var wg sync.WaitGroup
+	for g := 0; g < workers; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			<-start
+			for it := 0; it < iters; it++ {
+				for i, in := range inputs {
+					got, err := Detect(in)
+					if err != nil {
+						errCh <- fmt.Errorf("goroutine %d Detect[%d]: %v", id, i, err)
+						return
+					}
+					if !reflect.DeepEqual(got, wantResults[i]) {
+						errCh <- fmt.Errorf("goroutine %d Detect[%d]: got %+v, want %+v", id, i, got, wantResults[i])
+						return
+					}
+				}
+				for i, d := range domains {
+					got, err := domRef.MatchDomain(d)
+					if err != nil {
+						errCh <- fmt.Errorf("goroutine %d MatchDomain(%q): %v", id, d, err)
+						return
+					}
+					if !reflect.DeepEqual(got, wantMatches[i]) {
+						errCh <- fmt.Errorf("goroutine %d MatchDomain(%q): got %+v, want %+v", id, d, got, wantMatches[i])
+						return
+					}
+				}
+			}
+		}(g)
+	}
+	close(start)
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	wantPerRun := int64(workers * iters)
+	if got := metrics.Count(Code, monitoring.OutcomeOK); got != 2*wantPerRun {
+		t.Errorf("concurrent ok count = %d, want %d", got, 2*wantPerRun)
+	}
+	if got := metrics.Count(Code, monitoring.OutcomeTimeout); got != wantPerRun {
+		t.Errorf("concurrent timeout count = %d, want %d", got, wantPerRun)
+	}
+	if got := metrics.Count(Code, monitoring.OutcomeSSRFBlocked); got != wantPerRun {
+		t.Errorf("concurrent ssrf_blocked count = %d, want %d", got, wantPerRun)
 	}
 }

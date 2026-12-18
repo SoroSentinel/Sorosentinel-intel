@@ -5,10 +5,12 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -504,4 +506,69 @@ func TestDetectorRejectsInvalidIssuers(t *testing.T) {
 			t.Fatalf("asset fact = %q, want %q", got, "USDC:"+otherIssuer)
 		}
 	})
+}
+
+func TestDetectorsConcurrentRaceFree(t *testing.T) {
+	t.Parallel()
+
+	const workers = 50
+	const iters = 10
+
+	usdc, eur1, eur2, other := acct("USDCREF"), acct("EURONE"), acct("EURTWO"), acct("OTHER")
+	ref := mustRef(t, map[string][]string{
+		"USDC": {usdc},
+		"EURC": {eur1, eur2},
+		"XLM":  nil,
+	})
+
+	assets := []string{
+		"USDC:" + usdc,
+		"EURC:" + eur2,
+		"USDC:" + other,
+		"U5DC:" + other,
+		"USDCx:" + other,
+		"XLM:" + other,
+		"GOAT:" + other,
+		"native",
+	}
+
+	want := make([][]detectors.Evidence, len(assets))
+	for i, asset := range assets {
+		ev, err := ref.Detect(entity.Testnet, asset, asOf)
+		if err != nil {
+			t.Fatalf("sequential Detect(%q): %v", asset, err)
+		}
+		want[i] = ev
+	}
+
+	start := make(chan struct{})
+	errCh := make(chan error, workers)
+	var wg sync.WaitGroup
+	for g := 0; g < workers; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			<-start
+			for it := 0; it < iters; it++ {
+				for i, asset := range assets {
+					got, err := ref.Detect(entity.Testnet, asset, asOf)
+					if err != nil {
+						errCh <- fmt.Errorf("goroutine %d Detect(%q): %v", id, asset, err)
+						return
+					}
+					if !reflect.DeepEqual(got, want[i]) {
+						errCh <- fmt.Errorf("goroutine %d Detect(%q): got %+v, want %+v", id, asset, got, want[i])
+						return
+					}
+				}
+			}
+		}(g)
+	}
+	close(start)
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Fatal(err)
+	}
 }
