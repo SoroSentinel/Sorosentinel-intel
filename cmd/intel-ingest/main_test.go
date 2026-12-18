@@ -13,6 +13,7 @@ import (
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/entity"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/ingest"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/ingest/xdrcompat"
+	"github.com/SoroSentinel/Sorosentinel-intel/internal/ingest/xdrcompat/xdrtest"
 )
 
 // Intel #54 AC 3: an ingest log line carries ledger coordinates and counts, never
@@ -92,5 +93,61 @@ func TestHaltKindAlwaysNamesACause(t *testing.T) {
 	}
 	if got := haltKind(nil); got != "unclassified" {
 		t.Errorf("haltKind(nil) = %q; a nil exit still needs a label", got)
+	}
+}
+
+func TestRequiredFlags(t *testing.T) {
+	for _, args := range [][]string{{"-network", "testnet"}, {"-rpc-url", "https://rpc.example"}} {
+		var stderr bytes.Buffer
+		if code := run(t.Context(), args, &stderr, nil, nil, nil); code != 2 || !strings.Contains(stderr.String(), "Usage of intel-ingest") {
+			t.Fatalf("%v: exit %d: %s", args, code, stderr.String())
+		}
+	}
+}
+
+type pageSource struct{}
+
+func (pageSource) NetworkPassphrase(context.Context) (string, error) {
+	return ingest.TestnetPassphrase, nil
+}
+func (pageSource) Range(context.Context) (ingest.Range, error) {
+	return ingest.Range{Oldest: 1, Latest: 2}, nil
+}
+func (pageSource) Ledgers(context.Context, uint32, uint32) ([]ingest.RawLedger, error) {
+	var page []ingest.RawLedger
+	for seq := uint32(1); seq <= 2; seq++ {
+		l := xdrtest.Ledger{Seq: seq, Prev: xdrtest.Hash(seq - 1)}
+		page = append(page, ingest.RawLedger{Sequence: seq, Hash: fmt.Sprintf("%x", xdrtest.Hash(seq)), Meta: l.Bytes()})
+	}
+	return page, nil
+}
+
+type cancelSink struct{ cancel context.CancelFunc }
+
+func (s cancelSink) Ledger(context.Context, ingest.LedgerFacts) error { s.cancel(); return nil }
+
+func TestShutdownFinishesCurrentLedger(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cp := ingest.NewMemoryCheckpoint()
+	var stderr bytes.Buffer
+	code := run(ctx, []string{"-network", "testnet", "-rpc-url", "https://rpc.example", "-start-ledger", "1"}, &stderr, cp, cancelSink{cancel}, func(string) (ingest.Source, error) { return pageSource{}, nil })
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, stderr.String())
+	}
+	if seq, ok, err := cp.Last(t.Context(), entity.Testnet); err != nil || !ok || seq != 1 {
+		t.Fatalf("checkpoint = %d, %t, %v", seq, ok, err)
+	}
+}
+
+func TestPublicWorkerRejectsTestnet(t *testing.T) {
+	cp := ingest.NewMemoryCheckpoint()
+	var stderr bytes.Buffer
+	code := run(t.Context(), []string{"-network", "public", "-rpc-url", "https://rpc.example", "-start-ledger", "1"}, &stderr, cp, nil, func(string) (ingest.Source, error) { return pageSource{}, nil })
+	if code != 1 || !strings.Contains(stderr.String(), ingest.HaltWrongNetwork) {
+		t.Fatalf("exit %d: %s", code, stderr.String())
+	}
+	if _, ok, err := cp.Last(t.Context(), entity.Public); ok || err != nil {
+		t.Fatalf("public checkpoint present=%t err=%v", ok, err)
 	}
 }

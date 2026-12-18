@@ -690,3 +690,74 @@ func AccountHomeDomain(account, entryData string) (string, error) {
 	}
 	return string(acct.HomeDomain), nil
 }
+
+// ContractEffect identifies a successful upload or WASM deployment.
+// ContractID is empty for uploads.
+type ContractEffect struct {
+	WasmHash   [32]byte
+	ContractID string
+}
+
+// ContractAndWasm extracts the effect of an operation paired with its own
+// transaction result and apply metadata. The network assigned the address:
+// use the returned contract ID, never the salt or an event's emitter.
+func ContractAndWasm(op xdr.Operation, result xdr.TransactionResult, meta xdr.TransactionMeta) (ContractEffect, bool, error) {
+	var empty ContractEffect
+	if !result.Successful() || op.Body.Type != xdr.OperationTypeInvokeHostFunction {
+		return empty, false, nil
+	}
+	invoke := op.Body.InvokeHostFunctionOp
+	if invoke == nil {
+		return empty, false, ErrInvalidData
+	}
+	fn := invoke.HostFunction
+	var executable xdr.ContractExecutable
+	switch fn.Type {
+	case xdr.HostFunctionTypeHostFunctionTypeUploadContractWasm:
+		if fn.Wasm == nil || len(*fn.Wasm) == 0 {
+			return empty, false, ErrInvalidData
+		}
+		return ContractEffect{WasmHash: sha256.Sum256(*fn.Wasm)}, true, nil
+	case xdr.HostFunctionTypeHostFunctionTypeCreateContract:
+		if fn.CreateContract == nil {
+			return empty, false, ErrInvalidData
+		}
+		executable = fn.CreateContract.Executable
+	case xdr.HostFunctionTypeHostFunctionTypeCreateContractV2:
+		if fn.CreateContractV2 == nil {
+			return empty, false, ErrInvalidData
+		}
+		executable = fn.CreateContractV2.Executable
+	case xdr.HostFunctionTypeHostFunctionTypeInvokeContract:
+		return empty, false, nil
+	default:
+		return empty, false, ErrUnknownXDR
+	}
+	if executable.Type != xdr.ContractExecutableTypeContractExecutableWasm {
+		return empty, false, nil
+	}
+	if executable.WasmHash == nil {
+		return empty, false, ErrInvalidData
+	}
+	var value *xdr.ScVal
+	switch meta.V {
+	case 3:
+		if meta.V3 != nil && meta.V3.SorobanMeta != nil {
+			value = &meta.V3.SorobanMeta.ReturnValue
+		}
+	case 4:
+		if meta.V4 != nil && meta.V4.SorobanMeta != nil {
+			value = meta.V4.SorobanMeta.ReturnValue
+		}
+	default:
+		return empty, false, ErrUnknownXDR
+	}
+	if value == nil || value.Type != xdr.ScValTypeScvAddress || value.Address == nil || value.Address.Type != xdr.ScAddressTypeScAddressTypeContract || value.Address.ContractId == nil {
+		return empty, false, ErrInvalidData
+	}
+	id, err := strkey.Encode(strkey.VersionByteContract, value.Address.ContractId[:])
+	if err != nil {
+		return empty, false, ErrInvalidData
+	}
+	return ContractEffect{WasmHash: *executable.WasmHash, ContractID: id}, true, nil
+}

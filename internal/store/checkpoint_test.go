@@ -101,3 +101,22 @@ func TestWriterLeaseLossIsReportedToWatch(t *testing.T) {
 		t.Error("ping succeeded after Lost fired")
 	}
 }
+
+func TestCheckpointNetworkIsolation(t *testing.T) {
+	_, pool := migrated(t)
+	cp := NewCheckpoint(pool)
+	ctx := t.Context()
+	for _, n := range []entity.Network{entity.Testnet, entity.Public} {
+		if err := cp.Set(ctx, n, 100); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := cp.Set(ctx, entity.Testnet, 101); err != nil {
+		t.Fatal(err)
+	}
+	for n, want := range map[entity.Network]uint32{entity.Testnet: 101, entity.Public: 100} {
+		if got, ok, err := cp.Last(ctx, n); err != nil || !ok || got != want {
+			t.Errorf("%s: got %d,%t,%v want %d", n, got, ok, err, want)
+		}
+	}
+}

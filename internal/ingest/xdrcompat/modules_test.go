@@ -1,6 +1,7 @@
 package xdrcompat_test
 
 import (
+	"crypto/sha256"
 	"errors"
 	"reflect"
 	"testing"
@@ -96,5 +97,50 @@ func TestModulesOnLedgerWithoutContracts(t *testing.T) {
 	got, err := xdrcompat.Modules(l.Bytes())
 	if err != nil || len(got) != 0 {
 		t.Fatalf("got %d modules, err %v; want 0, nil", len(got), err)
+	}
+}
+
+func TestXDRCompatContractAndWasmExtraction(t *testing.T) {
+	code := []byte{0, 97, 115, 109, 1, 0, 0, 0}
+	hash := xdr.Hash(sha256.Sum256(code))
+	returned := xdrtest.ContractAddress(7)
+	meta := xdr.TransactionMeta{V: 4, V4: &xdr.TransactionMetaV4{SorobanMeta: &xdr.SorobanTransactionMetaV2{ReturnValue: &returned}}}
+	success := xdr.TransactionResult{Result: xdr.TransactionResultResult{Code: xdr.TransactionResultCodeTxSuccess}}
+	failed := xdr.TransactionResult{Result: xdr.TransactionResultResult{Code: xdr.TransactionResultCodeTxFailed}}
+	upload := xdr.HostFunction{Type: xdr.HostFunctionTypeHostFunctionTypeUploadContractWasm, Wasm: &code}
+	create := xdr.HostFunction{Type: xdr.HostFunctionTypeHostFunctionTypeCreateContract, CreateContract: &xdr.CreateContractArgs{
+		ContractIdPreimage: xdr.ContractIdPreimage{Type: xdr.ContractIdPreimageTypeContractIdPreimageFromAddress, FromAddress: &xdr.ContractIdPreimageFromAddress{Address: *xdrtest.AccountAddress(1).Address}},
+		Executable:         xdr.ContractExecutable{Type: xdr.ContractExecutableTypeContractExecutableWasm, WasmHash: &hash},
+	}}
+	for _, tc := range []struct {
+		name string
+		fn   xdr.HostFunction
+		id   string
+	}{
+		{"upload", upload, ""}, {"deploy", create, xdrtest.Contract(7)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			op := xdr.Operation{Body: xdr.OperationBody{Type: xdr.OperationTypeInvokeHostFunction, InvokeHostFunctionOp: &xdr.InvokeHostFunctionOp{HostFunction: tc.fn}}}
+			raw, err := op.MarshalBinary()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var decoded xdr.Operation
+			if err := xdr.SafeUnmarshal(raw, &decoded); err != nil {
+				t.Fatal(err)
+			}
+			got, ok, err := xdrcompat.ContractAndWasm(decoded, success, meta)
+			if err != nil || !ok || got.WasmHash != sha256.Sum256(code) || got.ContractID != tc.id {
+				t.Fatalf("effect=%+v ok=%v err=%v", got, ok, err)
+			}
+			if _, ok, err := xdrcompat.ContractAndWasm(decoded, failed, meta); ok || err != nil {
+				t.Fatalf("failed tx: ok=%v err=%v", ok, err)
+			}
+			if tc.id != "" {
+				if _, _, err := xdrcompat.ContractAndWasm(decoded, success, xdr.TransactionMeta{V: 4}); !errors.Is(err, xdrcompat.ErrInvalidData) {
+					t.Fatalf("missing contract address: %v", err)
+				}
+			}
+		})
 	}
 }

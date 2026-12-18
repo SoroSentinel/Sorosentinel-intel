@@ -37,6 +37,8 @@ var (
 	ErrWriterActive = errors.New("ingest: a writer is already active for this network")
 	// ErrNoStart: no checkpoint and no configured start ledger.
 	ErrNoStart = errors.New("ingest: no checkpoint and no start ledger")
+	// ErrSourceRejected indicates a request that cannot succeed without configuration changes.
+	ErrSourceRejected = errors.New("ingest: source rejected request")
 	// ErrRetriesExhausted: retryable errors in a row reached MaxRetries, so Run
 	// gave up. Nothing is being recorded even though no single cause was a halt.
 	ErrRetriesExhausted = errors.New("ingest: retryable errors exhausted")
@@ -46,7 +48,7 @@ var (
 // out of retries counts: from that point nothing is being recorded, whether or
 // not any single error was a halt cause, so the caller treats it like one.
 func IsHalt(err error) bool {
-	for _, h := range []error{ErrGap, ErrInconsistent, ErrWrongNetwork, ErrWriterActive, ErrNoStart, ErrRetriesExhausted,
+	for _, h := range []error{ErrGap, ErrInconsistent, ErrWrongNetwork, ErrWriterActive, ErrNoStart, ErrSourceRejected, ErrRetriesExhausted,
 		xdrcompat.ErrUnknownXDR, xdrcompat.ErrUnsupportedProtocol, xdrcompat.ErrInvalidData} {
 		if errors.Is(err, h) {
 			return true
@@ -60,6 +62,7 @@ func IsHalt(err error) bool {
 // parsed back out of an error string, so a rule can narrow a halt to one cause
 // without depending on wording.
 const (
+	HaltSourceRejected      = "source_rejected"
 	HaltGap                 = "gap"
 	HaltInconsistent        = "inconsistent"
 	HaltWrongNetwork        = "wrong_network"
@@ -78,6 +81,8 @@ func HaltKind(err error) string {
 	switch {
 	case err == nil:
 		return ""
+	case errors.Is(err, ErrSourceRejected):
+		return HaltSourceRejected
 	case errors.Is(err, ErrGap):
 		return HaltGap
 	case errors.Is(err, ErrInconsistent):
@@ -292,6 +297,10 @@ func (in *Ingester) Step(ctx context.Context) (int, error) {
 	}
 	done := 0
 	for _, raw := range page {
+		// Stop at a ledger boundary, before accepting another item from this page.
+		if err := ctx.Err(); err != nil {
+			return done, err
+		}
 		if err := in.process(ctx, next, raw); err != nil {
 			return done, err
 		}
