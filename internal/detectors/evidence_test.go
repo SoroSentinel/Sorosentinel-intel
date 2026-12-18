@@ -1,11 +1,16 @@
 package detectors
 
 import (
+	"bytes"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/stellar/go-stellar-sdk/strkey"
+
+	"github.com/SoroSentinel/Sorosentinel-intel/internal/entity"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/signal"
 )
 
@@ -176,6 +181,119 @@ func TestEvidenceFingerprintDeterminism(t *testing.T) {
 				t.Errorf("mutating %s collided with %s", name, prev)
 			}
 			seen[fp] = name
+		}
+	})
+}
+
+func TestIssuerFlagExtraction(t *testing.T) {
+	issuer := strkey.MustEncode(strkey.VersionByteAccountID, bytes.Repeat([]byte{7}, 32))
+	asOf := time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC)
+
+	const (
+		flagAuthRequired        uint32 = 0x1
+		flagAuthRevocable       uint32 = 0x2
+		flagAuthImmutable       uint32 = 0x4
+		flagAuthClawbackEnabled uint32 = 0x8
+	)
+
+	// Cover every single and combined bitmask across all 4 Stellar account flags (0x0..0xF).
+	for mask := uint32(0); mask < 16; mask++ {
+		wantReq := mask&flagAuthRequired != 0
+		wantRev := mask&flagAuthRevocable != 0
+		wantImm := mask&flagAuthImmutable != 0
+		wantClaw := mask&flagAuthClawbackEnabled != 0
+
+		ev, obs, err := ObserveIssuerFlags(entity.Public, issuer, mask, asOf)
+		if err != nil {
+			t.Fatalf("mask 0x%x: unexpected error: %v", mask, err)
+		}
+		if err := ev.Validate(); err != nil {
+			t.Fatalf("mask 0x%x: invalid evidence: %v", mask, err)
+		}
+		if ev.Detector != DetectorFlagsRisk || ev.Class != ClassOnchainPattern || ev.Category != CategoryIssuerFlags {
+			t.Fatalf("mask 0x%x: bad evidence metadata: %+v", mask, ev)
+		}
+		if ev.Entity != "public|account|"+issuer {
+			t.Fatalf("mask 0x%x: entity = %q", mask, ev.Entity)
+		}
+		// Must stay informational (signal.Unknown), never raising level above informational.
+		if ev.MaxLevel != signal.Unknown {
+			t.Fatalf("mask 0x%x: MaxLevel = %q, want %q", mask, ev.MaxLevel, signal.Unknown)
+		}
+		if obs.Bitmask != mask ||
+			obs.AuthRequired != wantReq ||
+			obs.AuthRevocable != wantRev ||
+			obs.AuthImmutable != wantImm ||
+			obs.AuthClawbackEnabled != wantClaw {
+			t.Fatalf("mask 0x%x: observation = %+v", mask, obs)
+		}
+
+		var wantNames []string
+		if wantReq {
+			wantNames = append(wantNames, "AUTH_REQUIRED")
+		}
+		if wantRev {
+			wantNames = append(wantNames, "AUTH_REVOCABLE")
+		}
+		if wantImm {
+			wantNames = append(wantNames, "AUTH_IMMUTABLE")
+		}
+		if wantClaw {
+			wantNames = append(wantNames, "AUTH_CLAWBACK_ENABLED")
+		}
+		if !reflect.DeepEqual(obs.Flags, wantNames) {
+			t.Fatalf("mask 0x%x: Flags = %v, want %v", mask, obs.Flags, wantNames)
+		}
+		wantSummary := "none"
+		if len(wantNames) > 0 {
+			wantSummary = strings.Join(wantNames, ",")
+		}
+		for name, want := range map[string]string{
+			"issuer":                issuer,
+			"flags_bitmask":         strconv.FormatUint(uint64(mask), 10),
+			"flags":                 wantSummary,
+			"auth_required":         strconv.FormatBool(wantReq),
+			"auth_revocable":        strconv.FormatBool(wantRev),
+			"auth_immutable":        strconv.FormatBool(wantImm),
+			"auth_clawback_enabled": strconv.FormatBool(wantClaw),
+		} {
+			if got, ok := ev.Fact(name); !ok || got != want {
+				t.Fatalf("mask 0x%x: fact %s = (%q, %v), want %q", mask, name, got, ok, want)
+			}
+		}
+	}
+
+	t.Run("muxed issuer normalizes to G account", func(t *testing.T) {
+		var m strkey.MuxedAccount
+		if err := m.SetAccountID(issuer); err != nil {
+			t.Fatal(err)
+		}
+		m.SetID(123)
+		muxed, err := m.Address()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ev, obs, err := ObserveIssuerFlags(entity.Testnet, muxed, flagAuthRevocable|flagAuthClawbackEnabled, asOf)
+		if err != nil {
+			t.Fatalf("ObserveIssuerFlags(muxed): %v", err)
+		}
+		if ev.Entity != "testnet|account|"+issuer || !obs.AuthRevocable || !obs.AuthClawbackEnabled {
+			t.Fatalf("got ev=%+v obs=%+v", ev, obs)
+		}
+	})
+
+	t.Run("hostile inputs fail loudly", func(t *testing.T) {
+		if _, _, err := ObserveIssuerFlags(entity.Public, "", flagAuthClawbackEnabled, asOf); err == nil {
+			t.Fatal("empty issuer accepted")
+		}
+		if _, _, err := ObserveIssuerFlags(entity.Public, "SABC", flagAuthClawbackEnabled, asOf); err == nil {
+			t.Fatal("invalid issuer accepted")
+		}
+		if _, _, err := ObserveIssuerFlags("futurenet", issuer, flagAuthClawbackEnabled, asOf); err == nil {
+			t.Fatal("unknown network accepted")
+		}
+		if _, _, err := ObserveIssuerFlags(entity.Public, issuer, flagAuthClawbackEnabled, time.Time{}); err == nil {
+			t.Fatal("zero asOf accepted")
 		}
 	})
 }

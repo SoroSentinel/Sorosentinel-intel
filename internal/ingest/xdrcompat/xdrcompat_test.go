@@ -202,3 +202,60 @@ func encodeLoosely(t *testing.T, meta xdr.LedgerCloseMeta) []byte {
 	t.Fatal("TransactionMeta not found in encoding")
 	return nil
 }
+
+func TestIssuerFlagExtraction(t *testing.T) {
+	issuer := xdrtest.Address(1)
+	other := xdrtest.Address(2)
+
+	for mask := uint32(0); mask < 16; mask++ {
+		wantReq := mask&uint32(xdr.AccountFlagsAuthRequiredFlag) != 0
+		wantRev := mask&uint32(xdr.AccountFlagsAuthRevocableFlag) != 0
+		wantImm := mask&uint32(xdr.AccountFlagsAuthImmutableFlag) != 0
+		wantClaw := mask&uint32(xdr.AccountFlagsAuthClawbackEnabledFlag) != 0
+
+		got := xdrcompat.ExtractAccountFlags(mask)
+		if got.Raw != mask ||
+			got.AuthRequired != wantReq ||
+			got.AuthRevocable != wantRev ||
+			got.AuthImmutable != wantImm ||
+			got.AuthClawbackEnabled != wantClaw {
+			t.Fatalf("ExtractAccountFlags(0x%x) = %+v", mask, got)
+		}
+
+		// Verify round-trip decoding from a serialized LedgerEntryData account entry.
+		acctEntry := xdrtest.Account(1, "")
+		acctEntry.Data.Account.Flags = xdr.Uint32(mask)
+		b64, err := xdr.MarshalBase64(acctEntry.Data)
+		if err != nil {
+			t.Fatalf("MarshalBase64(0x%x): %v", mask, err)
+		}
+		fromXDR, err := xdrcompat.AccountFlags(issuer, b64)
+		if err != nil {
+			t.Fatalf("AccountFlags(0x%x): %v", mask, err)
+		}
+		if fromXDR != got {
+			t.Fatalf("AccountFlags(0x%x) = %+v, want %+v", mask, fromXDR, got)
+		}
+	}
+
+	// Hostile / mismatched inputs must fail loudly.
+	acctEntry := xdrtest.Account(1, "")
+	b64, err := xdr.MarshalBase64(acctEntry.Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := xdrcompat.AccountFlags(other, b64); !errors.Is(err, xdrcompat.ErrInvalidData) {
+		t.Fatalf("mismatched account err = %v, want ErrInvalidData", err)
+	}
+	if _, err := xdrcompat.AccountFlags(issuer, "not-valid-base64!"); !errors.Is(err, xdrcompat.ErrUnknownXDR) {
+		t.Fatalf("corrupt XDR err = %v, want ErrUnknownXDR", err)
+	}
+	tl := xdrtest.Trustline(1, "USDC", 2)
+	tlB64, err := xdr.MarshalBase64(tl.Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := xdrcompat.AccountFlags(issuer, tlB64); !errors.Is(err, xdrcompat.ErrInvalidData) {
+		t.Fatalf("non-account entry err = %v, want ErrInvalidData", err)
+	}
+}

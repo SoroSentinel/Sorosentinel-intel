@@ -6,8 +6,11 @@ package entity
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"regexp"
 	"strings"
+
+	"github.com/stellar/go-stellar-sdk/strkey"
 )
 
 type Network string
@@ -109,6 +112,53 @@ func normalizeAccount(key string) (string, error) {
 		return "", &Error{ErrInvalidKey}
 	}
 	return key, nil
+}
+
+// NormalizeAccountInput validates a Stellar account StrKey (G... Ed25519
+// public key or M... muxed account), verifying its CRC16-XModem checksum, and
+// normalizes muxed M... addresses to their underlying G... account ID.
+// Empty inputs, invalid checksums, and non-account prefixes (S..., C..., T...)
+// return an error wrapping *Error{Code: ErrInvalidKey}.
+func NormalizeAccountInput(raw string) (string, error) {
+	if len(raw) == 0 || len(raw) > maxKeyLen {
+		return "", fmt.Errorf("%w: empty or oversized account", &Error{ErrInvalidKey})
+	}
+	if strings.HasPrefix(raw, "M") {
+		m, err := strkey.DecodeMuxedAccount(raw)
+		if err != nil {
+			return "", fmt.Errorf("%w: invalid muxed account: %v", &Error{ErrInvalidKey}, err)
+		}
+		acct, err := m.AccountID()
+		if err != nil {
+			return "", fmt.Errorf("%w: muxed account id: %v", &Error{ErrInvalidKey}, err)
+		}
+		return acct, nil
+	}
+	if !strkey.IsValidEd25519PublicKey(raw) {
+		return "", fmt.Errorf("%w: invalid StrKey account", &Error{ErrInvalidKey})
+	}
+	return raw, nil
+}
+
+// NormalizeAssetInput validates a classic asset ("native" or "CODE:ISSUER"),
+// verifying the issuer's StrKey checksum and normalizing any muxed M... issuer
+// to its underlying G... account ID before canonical key encoding.
+func NormalizeAssetInput(raw string) (string, error) {
+	if raw == "native" {
+		return raw, nil
+	}
+	if len(raw) == 0 || len(raw) > maxKeyLen {
+		return "", fmt.Errorf("%w: empty or oversized asset", &Error{ErrInvalidKey})
+	}
+	code, issuer, ok := strings.Cut(raw, ":")
+	if !ok || !assetCodeRe.MatchString(code) {
+		return "", fmt.Errorf("%w: invalid asset code", &Error{ErrInvalidKey})
+	}
+	normIssuer, err := NormalizeAccountInput(issuer)
+	if err != nil {
+		return "", err
+	}
+	return code + ":" + normIssuer, nil
 }
 
 func normalizeAsset(key string) (string, error) {

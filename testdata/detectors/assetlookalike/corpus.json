@@ -4,68 +4,68 @@
   "network": "testnet",
   "reference": {
     "USDC": [
-      "GREFUSDCISSUERAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      "GAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQDZ7H"
     ],
     "EURC": [
-      "GREFEURCISSUERONEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-      "GREFEURCISSUERTWOAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      "GABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEJXA",
+      "GABQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQHGPC"
     ],
     "BTC": [
-      "GREFBTCISSUERONEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-      "GREFBTCISSUERTWOAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      "GACAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAJJHP",
+      "GACQKBIFAUCQKBIFAUCQKBIFAUCQKBIFAUCQKBIFAUCQKBIFAUCQKG7N"
     ],
     "AQUA": [
-      "GREFAQUAISSUERAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      "GADAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDANWXK"
     ],
     "XLM": [],
     "COIN": [
-      "GSECONDISSUERAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      "GADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOZPI"
     ]
   },
   "cases": [
     {
       "name": "known USDC",
-      "asset": "USDC:GREFUSDCISSUERAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "asset": "USDC:GAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQDZ7H",
       "label": "clean"
     },
     {
       "name": "known EURC issuer one",
-      "asset": "EURC:GREFEURCISSUERONEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "asset": "EURC:GABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEJXA",
       "label": "clean"
     },
     {
       "name": "known EURC issuer two",
-      "asset": "EURC:GREFEURCISSUERTWOAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "asset": "EURC:GABQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQHGPC",
       "label": "clean"
     },
     {
       "name": "known BTC issuer two",
-      "asset": "BTC:GREFBTCISSUERTWOAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "asset": "BTC:GACQKBIFAUCQKBIFAUCQKBIFAUCQKBIFAUCQKBIFAUCQKBIFAUCQKG7N",
       "label": "clean"
     },
     {
       "name": "unrelated code",
-      "asset": "GOAT:GOTHERISSUERONEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "asset": "GOAT:GAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEARIHQ",
       "label": "clean"
     },
     {
       "name": "unrelated short code",
-      "asset": "AB:GOTHERISSUERONEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "asset": "AB:GAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEARIHQ",
       "label": "clean"
     },
     {
       "name": "affix too long",
-      "asset": "USDCABC:GOTHERISSUERONEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "asset": "USDCABC:GAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEARIHQ",
       "label": "clean"
     },
     {
       "name": "related code from known issuer",
-      "asset": "USDCX:GREFUSDCISSUERAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "asset": "USDCX:GAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQDZ7H",
       "label": "clean"
     },
     {
       "name": "same code other issuer",
-      "asset": "USDC:GOTHERISSUERONEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "asset": "USDC:GAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEARIHQ",
       "label": "lookalike",
       "expect": [
         {
@@ -76,7 +76,7 @@
     },
     {
       "name": "multi-issuer code, unknown third issuer",
-      "asset": "EURC:GOTHERISSUERTWOAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "asset": "EURC:GAEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSH7S",
       "label": "lookalike",
       "expect": [
         {
@@ -87,7 +87,7 @@
     },
     {
       "name": "lowercase code",
-      "asset": "usdc:GOTHERISSUERONEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "asset": "usdc:GAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEARIHQ",
       "label": "lookalike",
       "expect": [
         {
@@ -98,7 +98,7 @@
     },
     {
       "name": "digit 5 for S",
-      "asset": "U5DC:GOTHERISSUERONEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "asset": "U5DC:GAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEARIHQ",
       "label": "lookalike",
       "expect": [
         {
@@ -109,7 +109,7 @@
     },
     {
       "name": "digit 8 for B",
-      "asset": "8TC:GOTHERISSUERONEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "asset": "8TC:GAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEARIHQ",
       "label": "lookalike",
       "expect": [
         {
@@ -120,12 +120,12 @@
     },
     {
       "name": "digit 0 is not confusable with A",
-      "asset": "AQU0:GOTHERISSUERONEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "asset": "AQU0:GAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEARIHQ",
       "label": "clean"
     },
     {
       "name": "issued asset with a native-only code",
-      "asset": "XLM:GOTHERISSUERONEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "asset": "XLM:GAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEARIHQ",
       "label": "lookalike",
       "expect": [
         {
@@ -136,7 +136,7 @@
     },
     {
       "name": "issued xlm lowercase",
-      "asset": "xlm:GOTHERISSUERONEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "asset": "xlm:GAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEARIHQ",
       "label": "lookalike",
       "expect": [
         {
@@ -147,7 +147,7 @@
     },
     {
       "name": "digit 0 for O",
-      "asset": "C0IN:GOTHERISSUERONEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "asset": "C0IN:GAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEARIHQ",
       "label": "lookalike",
       "expect": [
         {
@@ -158,7 +158,7 @@
     },
     {
       "name": "digit 1 for I",
-      "asset": "CO1N:GOTHERISSUERONEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "asset": "CO1N:GAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEARIHQ",
       "label": "lookalike",
       "expect": [
         {
@@ -169,7 +169,7 @@
     },
     {
       "name": "lowercase l for I",
-      "asset": "COlN:GOTHERISSUERONEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "asset": "COlN:GAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEARIHQ",
       "label": "lookalike",
       "expect": [
         {
@@ -180,12 +180,12 @@
     },
     {
       "name": "uppercase L is not I",
-      "asset": "COLN:GOTHERISSUERONEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "asset": "COLN:GAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEARIHQ",
       "label": "clean"
     },
     {
       "name": "suffix x",
-      "asset": "USDCx:GOTHERISSUERONEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "asset": "USDCx:GAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEARIHQ",
       "label": "lookalike",
       "expect": [
         {
@@ -196,7 +196,7 @@
     },
     {
       "name": "prefix x",
-      "asset": "xUSDC:GOTHERISSUERONEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "asset": "xUSDC:GAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEARIHQ",
       "label": "lookalike",
       "expect": [
         {
@@ -207,7 +207,7 @@
     },
     {
       "name": "suffix 1",
-      "asset": "USDC1:GOTHERISSUERONEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "asset": "USDC1:GAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEARIHQ",
       "label": "lookalike",
       "expect": [
         {
@@ -218,7 +218,7 @@
     },
     {
       "name": "prefix and suffix",
-      "asset": "yEURCz:GOTHERISSUERONEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "asset": "yEURCz:GAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEARIHQ",
       "label": "lookalike",
       "expect": [
         {
@@ -229,7 +229,7 @@
     },
     {
       "name": "substitution plus suffix",
-      "asset": "U5DCx:GOTHERISSUERONEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "asset": "U5DCx:GAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEARIHQ",
       "label": "lookalike",
       "expect": [
         {
@@ -245,22 +245,22 @@
     },
     {
       "name": "issuer in lowercase",
-      "asset": "USDC:grefusdcissueraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "asset": "USDC:gaaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqdz7h",
       "label": "invalid"
     },
     {
       "name": "non-ASCII code (Cyrillic S)",
-      "asset": "U\u0405DC:GOTHERISSUERONEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "asset": "U\u0405DC:GAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEARIHQ",
       "label": "invalid"
     },
     {
       "name": "bidi override in code",
-      "asset": "US\u202eDC:GOTHERISSUERONEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "asset": "US\u202eDC:GAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEARIHQ",
       "label": "invalid"
     },
     {
       "name": "code too long",
-      "asset": "USDCUSDCUSDCX:GOTHERISSUERONEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "asset": "USDCUSDCUSDCX:GAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEARIHQ",
       "label": "invalid"
     },
     {

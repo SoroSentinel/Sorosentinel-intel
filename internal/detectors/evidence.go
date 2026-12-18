@@ -12,8 +12,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
+	"github.com/SoroSentinel/Sorosentinel-intel/internal/entity"
+	"github.com/SoroSentinel/Sorosentinel-intel/internal/ingest/xdrcompat"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/signal"
 )
 
@@ -153,4 +157,78 @@ func (e Evidence) Fingerprint() string {
 	}
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
+}
+
+const (
+	// DetectorFlagsRisk records factual issuer authorization account flags
+	// (informational only; never raises a verdict level on its own).
+	DetectorFlagsRisk   = "D-FLAGS-RISK"
+	CategoryIssuerFlags = "issuer_flags"
+)
+
+// IssuerFlagObservation holds factual Stellar account authorization bitflags
+// extracted from an issuer's account flags bitmask.
+type IssuerFlagObservation struct {
+	Bitmask             uint32
+	AuthRequired        bool
+	AuthRevocable       bool
+	AuthImmutable       bool
+	AuthClawbackEnabled bool
+	Flags               []string
+}
+
+// ObserveIssuerFlags extracts Stellar account authorization bitflags
+// (AUTH_REQUIRED, AUTH_REVOCABLE, AUTH_IMMUTABLE, AUTH_CLAWBACK_ENABLED) and
+// returns structured, factual observation metadata as informational Evidence
+// (MaxLevel = signal.Unknown so it never raises a verdict above informational
+// without human review).
+func ObserveIssuerFlags(network entity.Network, issuer string, flags uint32, asOf time.Time) (Evidence, IssuerFlagObservation, error) {
+	if asOf.IsZero() {
+		return Evidence{}, IssuerFlagObservation{}, fmt.Errorf("detectors: as_of is required")
+	}
+	normIssuer, err := entity.NormalizeAccountInput(issuer)
+	if err != nil {
+		return Evidence{}, IssuerFlagObservation{}, fmt.Errorf("detectors: invalid issuer: %w", err)
+	}
+	key, err := entity.Canonical(network, entity.Account, normIssuer)
+	if err != nil {
+		return Evidence{}, IssuerFlagObservation{}, fmt.Errorf("detectors: invalid entity: %w", err)
+	}
+
+	extracted := xdrcompat.ExtractAccountFlags(flags)
+	names := extracted.Names()
+	flagsSummary := "none"
+	if len(names) > 0 {
+		flagsSummary = strings.Join(names, ",")
+	}
+
+	obs := IssuerFlagObservation{
+		Bitmask:             extracted.Raw,
+		AuthRequired:        extracted.AuthRequired,
+		AuthRevocable:       extracted.AuthRevocable,
+		AuthImmutable:       extracted.AuthImmutable,
+		AuthClawbackEnabled: extracted.AuthClawbackEnabled,
+		Flags:               names,
+	}
+	ev := Evidence{
+		Detector: DetectorFlagsRisk,
+		Class:    ClassOnchainPattern,
+		Category: CategoryIssuerFlags,
+		Entity:   key,
+		MaxLevel: signal.Unknown,
+		Facts: []Fact{
+			{Name: "issuer", Value: normIssuer},
+			{Name: "flags_bitmask", Value: strconv.FormatUint(uint64(extracted.Raw), 10)},
+			{Name: "flags", Value: flagsSummary},
+			{Name: "auth_required", Value: strconv.FormatBool(extracted.AuthRequired)},
+			{Name: "auth_revocable", Value: strconv.FormatBool(extracted.AuthRevocable)},
+			{Name: "auth_immutable", Value: strconv.FormatBool(extracted.AuthImmutable)},
+			{Name: "auth_clawback_enabled", Value: strconv.FormatBool(extracted.AuthClawbackEnabled)},
+		},
+		ObservedAt: asOf.UTC(),
+	}
+	if err := ev.Validate(); err != nil {
+		return Evidence{}, IssuerFlagObservation{}, err
+	}
+	return ev, obs, nil
 }

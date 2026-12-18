@@ -162,12 +162,16 @@ func NewReference(set map[string][]string) (*Reference, error) {
 		e := refEntry{code: code, skeletons: skeletons(code)}
 		seen := map[string]bool{}
 		for _, iss := range issuers {
-			if _, err := entity.NormalizeKey(entity.Asset, code+":"+iss); err != nil {
+			normIss, err := entity.NormalizeAccountInput(iss)
+			if err != nil {
 				return nil, fmt.Errorf("%w: reference %q issuer: %v", ErrInvalidInput, code, err)
 			}
-			if !seen[iss] {
-				seen[iss] = true
-				e.issuers = append(e.issuers, iss)
+			if _, err := entity.NormalizeKey(entity.Asset, code+":"+normIss); err != nil {
+				return nil, fmt.Errorf("%w: reference %q issuer: %v", ErrInvalidInput, code, err)
+			}
+			if !seen[normIss] {
+				seen[normIss] = true
+				e.issuers = append(e.issuers, normIss)
 			}
 		}
 		if len(issuers) == 0 && !validCode(code) {
@@ -189,14 +193,18 @@ func (r *Reference) Detect(network entity.Network, asset string, asOf time.Time)
 	if asOf.IsZero() {
 		return nil, fmt.Errorf("%w: as_of is required", ErrInvalidInput)
 	}
-	key, err := entity.Canonical(network, entity.Asset, asset)
+	normAsset, err := entity.NormalizeAssetInput(asset)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
-	if asset == "native" {
+	key, err := entity.Canonical(network, entity.Asset, normAsset)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	if normAsset == "native" {
 		return nil, nil
 	}
-	code, issuer, _ := strings.Cut(asset, ":")
+	code, issuer, _ := strings.Cut(normAsset, ":")
 
 	// The asset is itself a known asset: nothing to compare.
 	if i, ok := r.byCode[code]; ok && r.entries[i].knows(issuer) {
@@ -215,7 +223,7 @@ func (r *Reference) Detect(network entity.Network, asset string, asOf time.Time)
 			continue
 		}
 		facts := []detectors.Fact{
-			{Name: "asset", Value: asset},
+			{Name: "asset", Value: normAsset},
 			{Name: "code", Value: code},
 			{Name: "issuer", Value: issuer},
 			{Name: "reference_code", Value: e.code},

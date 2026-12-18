@@ -5,6 +5,7 @@
 package fetcher
 
 import (
+	"compress/gzip"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"net/netip"
 	"net/url"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -38,6 +40,29 @@ var ErrBlocked = errors.New("fetcher: blocked")
 // ErrTooLarge is returned when the body exceeds MaxBodyBytes.
 var ErrTooLarge = errors.New("fetcher: response too large")
 
+// StatusClass classifies an HTTP response status code for callers deciding
+// whether to retry a fetch or treat it as terminal.
+type StatusClass string
+
+const (
+	StatusOK        StatusClass = "ok"
+	StatusRetryable StatusClass = "retryable"
+	StatusTerminal  StatusClass = "terminal"
+)
+
+// ClassifyStatus maps an HTTP status code to StatusOK (2xx), StatusRetryable
+// (408, 429, 5xx), or StatusTerminal (404 and other non-retryable statuses).
+func ClassifyStatus(code int) StatusClass {
+	switch {
+	case code >= 200 && code < 300:
+		return StatusOK
+	case code == http.StatusRequestTimeout || code == http.StatusTooManyRequests || (code >= 500 && code < 600):
+		return StatusRetryable
+	default:
+		return StatusTerminal
+	}
+}
+
 // Result is a fetched body plus the facts needed to store it as evidence.
 type Result struct {
 	FinalURL string
@@ -47,6 +72,11 @@ type Result struct {
 	// that (no header value is used to build a URL or a path).
 	Header http.Header
 	Body   []byte
+}
+
+// StatusClass returns the retry classification for this response's HTTP status.
+func (r Result) StatusClass() StatusClass {
+	return ClassifyStatus(r.Status)
 }
 
 // Fetcher fetches untrusted URLs under a fixed egress policy.
@@ -175,7 +205,18 @@ func (f *Fetcher) Get(ctx context.Context, rawURL string) (Result, error) {
 		return Result{}, err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxBodyBytes+1))
+	var reader io.Reader = resp.Body
+	switch strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding"))) {
+	case "", "identity":
+	case "gzip", "x-gzip":
+		gz, err := gzip.NewReader(io.LimitReader(resp.Body, MaxBodyBytes+1))
+		if err != nil {
+			return Result{}, err
+		}
+		defer gz.Close()
+		reader = gz
+	}
+	body, err := io.ReadAll(io.LimitReader(reader, MaxBodyBytes+1))
 	if err != nil {
 		return Result{}, err
 	}

@@ -2,6 +2,7 @@ package assetlookalike
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"os"
@@ -17,8 +18,11 @@ import (
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/entity"
 )
 
-// Synthetic placeholder accounts (shape-valid, not real issuers).
-func acct(name string) string { return ("G" + name + strings.Repeat("A", 56))[:56] }
+// Synthetic deterministic placeholder accounts with valid Ed25519 StrKey checksums (not real issuers).
+func acct(name string) string {
+	sum := sha256.Sum256([]byte("sorosentinel-test-acct:" + name))
+	return strkey.MustEncode(strkey.VersionByteAccountID, sum[:])
+}
 
 var asOf = time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC)
 
@@ -266,7 +270,7 @@ func TestReferenceAssetsValidation(t *testing.T) {
 	issuerB := validStrKey(2)
 	contractAddr := strkey.MustEncode(strkey.VersionByteContract, bytes.Repeat([]byte{3}, 32))
 	// Shape-valid G-address with an invalid CRC16 checksum.
-	badChecksum := acct("BADCHECKSUM")
+	badChecksum := ("GBADCHECKSUM" + strings.Repeat("A", 56))[:56]
 
 	dir := t.TempDir()
 	writeFile := func(name, content string) string {
@@ -404,6 +408,100 @@ func TestReferenceAssetsValidation(t *testing.T) {
 	t.Run("missing file returns error", func(t *testing.T) {
 		if _, err := LoadReference(filepath.Join(dir, "does-not-exist.json")); err == nil {
 			t.Fatal("expected error for missing file")
+		}
+	})
+}
+
+func TestDetectorRejectsInvalidIssuers(t *testing.T) {
+	knownIssuer := validStrKey(1)
+	otherIssuer := validStrKey(2)
+	ref := mustRef(t, map[string][]string{"USDC": {knownIssuer}})
+
+	// Corrupt the final checksum character of an otherwise valid G-address.
+	badChecksum := knownIssuer[:len(knownIssuer)-1] + "A"
+	if badChecksum == knownIssuer {
+		badChecksum = knownIssuer[:len(knownIssuer)-1] + "B"
+	}
+	seedAddr := strkey.MustEncode(strkey.VersionByteSeed, bytes.Repeat([]byte{3}, 32))
+	contractAddr := strkey.MustEncode(strkey.VersionByteContract, bytes.Repeat([]byte{4}, 32))
+	hashTxAddr := strkey.MustEncode(strkey.VersionByteHashTx, bytes.Repeat([]byte{5}, 32))
+
+	invalidAssets := map[string]string{
+		"empty issuer":         "USDC:",
+		"empty asset":          "",
+		"missing issuer":       "USDC",
+		"invalid checksum":     "USDC:" + badChecksum,
+		"seed prefix S":        "USDC:" + seedAddr,
+		"contract prefix C":    "USDC:" + contractAddr,
+		"pre-auth tx prefix T": "USDC:" + hashTxAddr,
+		"malformed muxed M":    "USDC:M" + strings.Repeat("A", 55),
+		"truncated G":          "USDC:GABC",
+		"lowercase G":          "USDC:" + strings.ToLower(knownIssuer),
+	}
+	for name, asset := range invalidAssets {
+		t.Run("detect rejects "+name, func(t *testing.T) {
+			ev, err := ref.Detect(entity.Public, asset, asOf)
+			if !errors.Is(err, ErrInvalidInput) || ev != nil {
+				t.Fatalf("Detect(%q) = (%v, %v), want (nil, ErrInvalidInput)", asset, ev, err)
+			}
+		})
+	}
+
+	// Reference construction also rejects invalid checksums, wrong prefixes, and empty issuers.
+	for name, iss := range map[string]string{
+		"empty":            "",
+		"invalid checksum": badChecksum,
+		"seed S":           seedAddr,
+		"contract C":       contractAddr,
+		"hashTx T":         hashTxAddr,
+	} {
+		t.Run("reference rejects "+name, func(t *testing.T) {
+			if _, err := NewReference(map[string][]string{"USDC": {iss}}); !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("NewReference(%q) err = %v, want ErrInvalidInput", iss, err)
+			}
+		})
+	}
+
+	mustMuxed := func(g string, id uint64) string {
+		t.Helper()
+		var m strkey.MuxedAccount
+		if err := m.SetAccountID(g); err != nil {
+			t.Fatal(err)
+		}
+		m.SetID(id)
+		addr, err := m.Address()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return addr
+	}
+
+	t.Run("muxed known issuer normalizes to G before lookup", func(t *testing.T) {
+		muxedKnown := mustMuxed(knownIssuer, 42)
+		ev, err := ref.Detect(entity.Public, "USDC:"+muxedKnown, asOf)
+		if err != nil {
+			t.Fatalf("Detect(muxed known) err = %v", err)
+		}
+		if len(ev) != 0 {
+			t.Fatalf("known muxed issuer should not trigger lookalike: %+v", ev)
+		}
+	})
+
+	t.Run("muxed unknown issuer normalizes to G before lookup", func(t *testing.T) {
+		muxedOther := mustMuxed(otherIssuer, 99)
+		ev, err := ref.Detect(entity.Public, "USDC:"+muxedOther, asOf)
+		if err != nil || len(ev) != 1 {
+			t.Fatalf("Detect(muxed other) = (%v, %v), want 1 evidence item", ev, err)
+		}
+		wantEntity := "public|asset|USDC:" + otherIssuer
+		if ev[0].Entity != wantEntity {
+			t.Fatalf("entity = %q, want %q", ev[0].Entity, wantEntity)
+		}
+		if got, _ := ev[0].Fact("issuer"); got != otherIssuer {
+			t.Fatalf("issuer fact = %q, want %q", got, otherIssuer)
+		}
+		if got, _ := ev[0].Fact("asset"); got != "USDC:"+otherIssuer {
+			t.Fatalf("asset fact = %q, want %q", got, "USDC:"+otherIssuer)
 		}
 	})
 }

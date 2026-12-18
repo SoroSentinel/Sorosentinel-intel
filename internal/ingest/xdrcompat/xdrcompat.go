@@ -690,3 +690,70 @@ func AccountHomeDomain(account, entryData string) (string, error) {
 	}
 	return string(acct.HomeDomain), nil
 }
+
+// IssuerFlags holds the Stellar account authorization bitflags extracted from
+// an AccountEntry's Flags bitmask (xdr.AccountFlags).
+type IssuerFlags struct {
+	Raw                 uint32
+	AuthRequired        bool
+	AuthRevocable       bool
+	AuthImmutable       bool
+	AuthClawbackEnabled bool
+}
+
+// Names returns the set flag names in canonical bit order.
+func (f IssuerFlags) Names() []string {
+	var out []string
+	if f.AuthRequired {
+		out = append(out, "AUTH_REQUIRED")
+	}
+	if f.AuthRevocable {
+		out = append(out, "AUTH_REVOCABLE")
+	}
+	if f.AuthImmutable {
+		out = append(out, "AUTH_IMMUTABLE")
+	}
+	if f.AuthClawbackEnabled {
+		out = append(out, "AUTH_CLAWBACK_ENABLED")
+	}
+	return out
+}
+
+// ExtractAccountFlags decodes the four Stellar account authorization bitflags
+// (AUTH_REQUIRED=0x1, AUTH_REVOCABLE=0x2, AUTH_IMMUTABLE=0x4,
+// AUTH_CLAWBACK_ENABLED=0x8) from a raw AccountEntry flags bitmask.
+func ExtractAccountFlags(flags uint32) IssuerFlags {
+	return IssuerFlags{
+		Raw:                 flags,
+		AuthRequired:        flags&uint32(xdr.AccountFlagsAuthRequiredFlag) != 0,
+		AuthRevocable:       flags&uint32(xdr.AccountFlagsAuthRevocableFlag) != 0,
+		AuthImmutable:       flags&uint32(xdr.AccountFlagsAuthImmutableFlag) != 0,
+		AuthClawbackEnabled: flags&uint32(xdr.AccountFlagsAuthClawbackEnabledFlag) != 0,
+	}
+}
+
+// AccountFlags decodes a base64 LedgerEntryData (getLedgerEntries `xdr`),
+// requires it to be the given account's entry, and returns its authorization
+// bitflags.
+func AccountFlags(account, entryData string) (IssuerFlags, error) {
+	var d xdr.LedgerEntryData
+	if err := xdr.SafeUnmarshalBase64(entryData, &d); err != nil {
+		return IssuerFlags{}, fmt.Errorf("%w: %v", ErrUnknownXDR, err)
+	}
+	again, err := xdr.MarshalBase64(d)
+	if err != nil || again != entryData {
+		return IssuerFlags{}, fmt.Errorf("%w: re-encoding differs", ErrUnknownXDR)
+	}
+	if d.Type != xdr.LedgerEntryTypeAccount {
+		return IssuerFlags{}, fmt.Errorf("%w: entry is not an account", ErrInvalidData)
+	}
+	acct := d.MustAccount()
+	addr, err := address(acct.AccountId)
+	if err != nil {
+		return IssuerFlags{}, err
+	}
+	if addr != account {
+		return IssuerFlags{}, fmt.Errorf("%w: entry is for another account", ErrInvalidData)
+	}
+	return ExtractAccountFlags(uint32(acct.Flags)), nil
+}

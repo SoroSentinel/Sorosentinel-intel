@@ -2,6 +2,7 @@ package fetcher
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
@@ -516,6 +517,173 @@ func TestFetcherSizeCapAndSlowlorisTimeout(t *testing.T) {
 				t.Fatalf("goroutines: baseline %d, after cancellation %d", baseline, runtime.NumGoroutine())
 			}
 			time.Sleep(20 * time.Millisecond)
+		}
+	})
+}
+
+func TestFetcherEncodingAndStatusCodes(t *testing.T) {
+	const sampleTOML = "VERSION=\"2.0.0\"\n"
+
+	gzipBytes := func(t *testing.T, raw []byte) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		zw := gzip.NewWriter(&buf)
+		if _, err := zw.Write(raw); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+
+	t.Run("Content-Type variants and missing Content-Type", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			ct     string
+			omitCT bool
+		}{
+			{name: "text/plain", ct: "text/plain; charset=utf-8"},
+			{name: "application/toml", ct: "application/toml"},
+			{name: "missing Content-Type", omitCT: true},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				f := newServer(t, func(w http.ResponseWriter, _ *http.Request) {
+					if tc.omitCT {
+						w.Header()["Content-Type"] = nil
+					} else {
+						w.Header().Set("Content-Type", tc.ct)
+					}
+					w.Write([]byte(sampleTOML))
+				}, loopbackOnly)
+				res, err := f.Get(context.Background(), "https://example.com/.well-known/stellar.toml")
+				if err != nil {
+					t.Fatalf("Get: %v", err)
+				}
+				if res.Status != http.StatusOK || res.StatusClass() != StatusOK {
+					t.Fatalf("status=%d class=%q", res.Status, res.StatusClass())
+				}
+				if string(res.Body) != sampleTOML {
+					t.Fatalf("body = %q, want %q", string(res.Body), sampleTOML)
+				}
+				wantCT := tc.ct
+				if tc.omitCT {
+					wantCT = ""
+				}
+				if gotCT := res.Header.Get("Content-Type"); gotCT != wantCT {
+					t.Fatalf("Content-Type = %q, want %q", gotCT, wantCT)
+				}
+			})
+		}
+	})
+
+	t.Run("valid gzip response decompresses under cap", func(t *testing.T) {
+		gzPayload := gzipBytes(t, []byte(sampleTOML))
+		f := newServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/toml")
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Write(gzPayload)
+		}, loopbackOnly)
+		res, err := f.Get(context.Background(), "https://example.com/.well-known/stellar.toml")
+		if err != nil {
+			t.Fatalf("Get gzip: %v", err)
+		}
+		if string(res.Body) != sampleTOML {
+			t.Fatalf("body = %q, want %q", string(res.Body), sampleTOML)
+		}
+	})
+
+	t.Run("gzip bomb bounded by decompressed byte cap", func(t *testing.T) {
+		// 4 MiB of zeros compresses well below MaxBodyBytes on the wire,
+		// so only a decompressed byte cap stops it with ErrTooLarge.
+		bomb := gzipBytes(t, make([]byte, 4<<20))
+		if len(bomb) >= MaxBodyBytes {
+			t.Fatalf("test setup: compressed bomb is %d bytes, expected < %d", len(bomb), MaxBodyBytes)
+		}
+		f := newServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Write(bomb)
+		}, loopbackOnly)
+		res, err := f.Get(context.Background(), "https://example.com/.well-known/stellar.toml")
+		if !errors.Is(err, ErrTooLarge) {
+			t.Fatalf("gzip bomb err = %v, want ErrTooLarge", err)
+		}
+		if len(res.Body) != 0 {
+			t.Fatalf("gzip bomb returned %d partial bytes", len(res.Body))
+		}
+	})
+
+	t.Run("corrupt gzip fails loud", func(t *testing.T) {
+		f := newServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Write([]byte("not-a-gzip-stream"))
+		}, loopbackOnly)
+		res, err := f.Get(context.Background(), "https://example.com/.well-known/stellar.toml")
+		if err == nil || len(res.Body) != 0 {
+			t.Fatalf("corrupt gzip = (%+v, %v), want error and empty body", res, err)
+		}
+	})
+
+	t.Run("status codes map to retryable vs terminal", func(t *testing.T) {
+		cases := []struct {
+			code int
+			want StatusClass
+		}{
+			{http.StatusOK, StatusOK},
+			{http.StatusNotFound, StatusTerminal},
+			{http.StatusForbidden, StatusTerminal},
+			{http.StatusTooManyRequests, StatusRetryable},
+			{http.StatusInternalServerError, StatusRetryable},
+			{http.StatusServiceUnavailable, StatusRetryable},
+		}
+		for _, tc := range cases {
+			t.Run(fmt.Sprintf("status_%d", tc.code), func(t *testing.T) {
+				f := newServer(t, func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(tc.code)
+				}, loopbackOnly)
+				res, err := f.Get(context.Background(), "https://example.com/.well-known/stellar.toml")
+				if err != nil {
+					t.Fatalf("Get(%d): %v", tc.code, err)
+				}
+				if res.Status != tc.code {
+					t.Fatalf("Status = %d, want %d", res.Status, tc.code)
+				}
+				if got := res.StatusClass(); got != tc.want {
+					t.Fatalf("StatusClass(%d) = %q, want %q", tc.code, got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("custom User-Agent sent without leaking secrets", func(t *testing.T) {
+		var gotHeaders http.Header
+		f := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+			gotHeaders = r.Header.Clone()
+			w.Write([]byte(sampleTOML))
+		}, loopbackOnly)
+		if _, err := f.Get(context.Background(), "https://example.com/.well-known/stellar.toml"); err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		ua := gotHeaders.Get("User-Agent")
+		if ua != userAgent {
+			t.Fatalf("User-Agent = %q, want %q", ua, userAgent)
+		}
+		if strings.Contains(strings.ToLower(ua), "go-http-client") {
+			t.Fatalf("User-Agent fell back to default Go client: %q", ua)
+		}
+		for _, forbidden := range []string{"Authorization", "Proxy-Authorization", "Cookie", "X-Api-Key"} {
+			if got := gotHeaders.Get(forbidden); got != "" {
+				t.Fatalf("unexpected sensitive header %s=%q", forbidden, got)
+			}
+		}
+		for k, vals := range gotHeaders {
+			joined := strings.ToLower(strings.Join(vals, " "))
+			for _, secretMarker := range []string{"bearer ", "token", "secret", "password", "apikey"} {
+				if strings.Contains(joined, secretMarker) {
+					t.Fatalf("header %s leaked secret marker %q: %q", k, secretMarker, joined)
+				}
+			}
 		}
 	})
 }
