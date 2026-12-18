@@ -1,6 +1,7 @@
 package verdict
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
@@ -221,18 +222,111 @@ func TestOrderIndependent(t *testing.T) {
 	}
 }
 
-// Replay: stored (evidence, as_of, ruleset_version) reproduce stored verdicts.
+// Replay: stored (evidence, as_of, ruleset_version) and state transitions
+// reproduce stored verdicts byte-for-byte without wall-clock dependence.
+type replayTransition struct {
+	Action   string              `json:"action"`
+	Actor    string              `json:"actor"`
+	Reason   string              `json:"reason,omitempty"`
+	AsOf     *time.Time          `json:"as_of,omitempty"`
+	Evidence []evidence.Evidence `json:"evidence,omitempty"`
+}
+
+type replayWant struct {
+	Level        signal.Internal `json:"level"`
+	RuleID       string          `json:"rule_id"`
+	Category     string          `json:"category"`
+	EvidenceIDs  []int64         `json:"evidence_ids"`
+	NeedsReview  bool            `json:"needs_review,omitempty"`
+	Status       Status          `json:"status,omitempty"`
+	Disputed     bool            `json:"disputed,omitempty"`
+	PublicSignal signal.Public   `json:"public_signal,omitempty"`
+	AsOf         *time.Time      `json:"as_of,omitempty"`
+}
+
 type replayCase struct {
 	Name           string              `json:"name"`
 	RulesetVersion string              `json:"ruleset_version"`
 	AsOf           time.Time           `json:"as_of"`
 	Evidence       []evidence.Evidence `json:"evidence"`
-	Want           struct {
-		Level       signal.Internal `json:"level"`
-		RuleID      string          `json:"rule_id"`
-		Category    string          `json:"category"`
-		EvidenceIDs []int64         `json:"evidence_ids"`
-	} `json:"want"`
+	Transitions    []replayTransition  `json:"transitions,omitempty"`
+	Want           replayWant          `json:"want"`
+}
+
+func runReplayCase(t *testing.T, c replayCase) ([]byte, Decision) {
+	t.Helper()
+	rs, err := Lookup(c.RulesetVersion)
+	if err != nil {
+		t.Fatalf("%s: %v", c.Name, err)
+	}
+	ev := slices.Clone(c.Evidence)
+	d, err := Decide(ev, c.AsOf, rs)
+	if err != nil {
+		t.Fatalf("%s: Decide: %v", c.Name, err)
+	}
+	v, _, _, err := Apply(nil, ev[0].EntityID, d, EngineActor)
+	if err != nil {
+		t.Fatalf("%s: initial Apply: %v", c.Name, err)
+	}
+	for i, tr := range c.Transitions {
+		switch tr.Action {
+		case "dispute":
+			v, _, err = SetDisputed(v, true, tr.Actor, tr.Reason)
+		case "clear_dispute":
+			v, _, err = SetDisputed(v, false, tr.Actor, tr.Reason)
+		case "revoke":
+			v, _, err = SetStatus(v, Revoked, tr.Actor, tr.Reason)
+		case "reinstate":
+			v, _, err = SetStatus(v, Active, tr.Actor, tr.Reason)
+		case "recompute":
+			if tr.AsOf == nil {
+				t.Fatalf("%s: transition %d (recompute) missing as_of", c.Name, i)
+			}
+			ev = append(ev, tr.Evidence...)
+			d, err = Decide(ev, *tr.AsOf, rs)
+			if err != nil {
+				t.Fatalf("%s: transition %d Decide: %v", c.Name, i, err)
+			}
+			actor := tr.Actor
+			if actor == "" {
+				actor = EngineActor
+			}
+			v, _, _, err = Apply(&v, v.EntityID, d, actor)
+		default:
+			t.Fatalf("%s: transition %d unknown action %q", c.Name, i, tr.Action)
+		}
+		if err != nil {
+			t.Fatalf("%s: transition %d (%s): %v", c.Name, i, tr.Action, err)
+		}
+	}
+
+	got := replayWant{
+		Level:       v.Level,
+		RuleID:      v.RuleID,
+		Category:    v.Category,
+		EvidenceIDs: v.EvidenceIDs,
+	}
+	if len(c.Transitions) > 0 || c.Want.Status != "" || c.Want.PublicSignal != "" || c.Want.Disputed {
+		pub, err := v.PublicSignal()
+		if err != nil {
+			t.Fatalf("%s: PublicSignal: %v", c.Name, err)
+		}
+		got.Status = v.Status
+		got.Disputed = v.Disputed
+		got.PublicSignal = pub
+	}
+	if c.Want.NeedsReview || (len(c.Transitions) > 0 && d.NeedsReview) {
+		got.NeedsReview = d.NeedsReview
+	}
+	if c.Want.AsOf != nil {
+		asOf := v.AsOf.UTC()
+		got.AsOf = &asOf
+	}
+	gotJSON, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("%s: marshal got: %v", c.Name, err)
+	}
+	return gotJSON, d
 }
 
 func TestReplayStoredVerdicts(t *testing.T) {
@@ -244,21 +338,306 @@ func TestReplayStoredVerdicts(t *testing.T) {
 	if err := json.Unmarshal(raw, &cases); err != nil {
 		t.Fatal(err)
 	}
-	if len(cases) == 0 {
-		t.Fatal("no replay cases")
+	if len(cases) < 12 {
+		t.Fatalf("expected at least 12 replay cases, got %d", len(cases))
 	}
 	for _, c := range cases {
-		rs, err := Lookup(c.RulesetVersion)
-		if err != nil {
-			t.Fatalf("%s: %v", c.Name, err)
+		t.Run(c.Name, func(t *testing.T) {
+			want := c.Want
+			if want.AsOf != nil {
+				u := want.AsOf.UTC()
+				want.AsOf = &u
+			}
+			wantJSON, err := json.Marshal(want)
+			if err != nil {
+				t.Fatalf("marshal want: %v", err)
+			}
+			gotJSON, d := runReplayCase(t, c)
+			if !bytes.Equal(gotJSON, wantJSON) {
+				t.Fatalf("replay mismatch:\n got: %s\nwant: %s", gotJSON, wantJSON)
+			}
+			if len(c.Transitions) == 0 && !d.AsOf.Equal(c.AsOf) {
+				t.Fatalf("as_of = %v; want %v", d.AsOf, c.AsOf)
+			}
+			// Re-running must produce byte-for-byte identical output.
+			gotJSON2, _ := runReplayCase(t, c)
+			if !bytes.Equal(gotJSON, gotJSON2) {
+				t.Fatalf("non-deterministic replay:\nrun1: %s\nrun2: %s", gotJSON, gotJSON2)
+			}
+		})
+	}
+}
+
+func TestAutomatedEvidenceCapsAtSuspicious(t *testing.T) {
+	// Combine every automated detector across independent classes without
+	// analyst confirmation: level must cap at suspicious, never malicious.
+	automated := []evidence.Evidence{
+		lookalike(1, at(0), nil),
+		homeDomain(2, at(1)),
+		flagsRisk(3, at(2)),
+		{
+			ID: 4, EntityID: 1, SourceKind: evidence.Heuristic,
+			Detector: evidence.DetectorTrustlineSpam, Class: evidence.ClassOnchainPattern,
+			Category: "trustline_spam", ObservedAt: at(3),
+		},
+		{
+			ID: 5, EntityID: 1, SourceKind: evidence.Heuristic,
+			Detector: evidence.DetectorAccountTakeover, Class: evidence.ClassOnchainPattern,
+			Category: "account_takeover", ObservedAt: at(4),
+		},
+		{
+			ID: 6, EntityID: 1, SourceKind: evidence.Scan,
+			Detector: evidence.DetectorContractScan, Class: evidence.ClassScan,
+			Category: "contract_scan", ObservedAt: at(5),
+		},
+		{
+			ID: 7, EntityID: 1, SourceKind: evidence.Community,
+			Detector: evidence.DetectorCommunityReport, Class: evidence.ClassCommunity,
+			Category: "impersonation_asset", ObservedAt: at(6),
+		},
+	}
+
+	d := mustDecide(t, automated, at(7))
+	if d.Level != signal.Suspicious || d.RuleID != RuleAutomated || d.NeedsReview {
+		t.Fatalf("combined automated evidence got %+v; want suspicious/%s", d, RuleAutomated)
+	}
+
+	// A curated note without an explicit confirmation still caps at suspicious.
+	curatedNote := evidence.Evidence{
+		ID: 8, EntityID: 1, SourceKind: evidence.Curated,
+		Detector: evidence.DetectorCurated, Class: evidence.ClassHuman,
+		Category: "impersonation_asset", ObservedAt: at(7),
+	}
+	dNote := mustDecide(t, append(slices.Clone(automated), curatedNote), at(8))
+	if dNote.Level != signal.Suspicious || dNote.RuleID != RuleAutomated {
+		t.Fatalf("automated + unconfirmed curated note got %+v; want suspicious/%s", dNote, RuleAutomated)
+	}
+
+	// Adding human confirmation alongside >=1 automated evidence item allows malicious.
+	withHuman := append(slices.Clone(automated), confirm(9, at(8), signal.Malicious))
+	dMal := mustDecide(t, withHuman, at(9))
+	if dMal.Level != signal.Malicious || dMal.RuleID != RuleHumanConfirmed || dMal.NeedsReview {
+		t.Fatalf("automated + human confirmation got %+v; want malicious/%s", dMal, RuleHumanConfirmed)
+	}
+
+	// Single automated evidence item + human confirmation also allows malicious.
+	singleWithHuman := []evidence.Evidence{
+		lookalike(10, at(0), nil),
+		confirm(11, at(1), signal.Malicious),
+	}
+	dSingle := mustDecide(t, singleWithHuman, at(2))
+	if dSingle.Level != signal.Malicious || dSingle.RuleID != RuleHumanConfirmed {
+		t.Fatalf("single evidence + human confirmation got %+v; want malicious/%s", dSingle, RuleHumanConfirmed)
+	}
+
+	// Ruleset validation rejects any non-curated source configured above suspicious.
+	for _, tc := range []struct {
+		name   string
+		source evidence.SourceKind
+		class  evidence.Class
+		det    string
+	}{
+		{"heuristic", evidence.Heuristic, evidence.ClassOnchainPattern, evidence.DetectorAssetLookalike},
+		{"scan", evidence.Scan, evidence.ClassScan, evidence.DetectorContractScan},
+		{"community", evidence.Community, evidence.ClassCommunity, evidence.DetectorCommunityReport},
+	} {
+		rs := Ruleset{
+			Version: "2026.10.99",
+			Detectors: map[string]DetectorRule{
+				tc.det: {Class: tc.class, Source: tc.source, MaxAlone: signal.Malicious},
+			},
 		}
-		d, err := Decide(c.Evidence, c.AsOf, rs)
-		if err != nil {
-			t.Fatalf("%s: %v", c.Name, err)
+		if err := rs.Validate(); err == nil {
+			t.Errorf("ruleset with %s MaxAlone=malicious was accepted", tc.name)
 		}
-		if d.Level != c.Want.Level || d.RuleID != c.Want.RuleID || d.Category != c.Want.Category ||
-			!slices.Equal(d.EvidenceIDs, c.Want.EvidenceIDs) || !d.AsOf.Equal(c.AsOf) {
-			t.Errorf("%s: replay got %+v, stored %+v", c.Name, d, c.Want)
+	}
+}
+
+func TestNoVerdictWithoutEvidence(t *testing.T) {
+	// Empty evidence slices (nil and non-nil empty) are rejected by Decide.
+	for name, ev := range map[string][]evidence.Evidence{
+		"nil":   nil,
+		"empty": {},
+	} {
+		d, err := Decide(ev, at(1), V1)
+		if !errors.Is(err, ErrNoEvidence) {
+			t.Errorf("Decide(%s): err = %v; want ErrNoEvidence", name, err)
+		}
+		if d.Level != "" || len(d.EvidenceIDs) != 0 {
+			t.Errorf("Decide(%s) returned non-zero decision: %+v", name, d)
+		}
+	}
+
+	// Persisting or transitioning to any verdict level with 0 evidence is rejected.
+	levels := []signal.Internal{signal.Unknown, signal.Benign, signal.Suspicious, signal.Malicious}
+	actors := []string{EngineActor, "analyst-1"}
+	for _, target := range levels {
+		for _, actor := range actors {
+			for _, emptyIDs := range [][]int64{nil, {}} {
+				ruleID := RuleAutomated
+				if target == signal.Malicious || target == signal.Benign {
+					ruleID = RuleHumanConfirmed
+				} else if target == signal.Unknown {
+					ruleID = RuleNoActiveEvidence
+				}
+				d := Decision{
+					Level:          target,
+					RuleID:         ruleID,
+					AsOf:           at(1),
+					RulesetVersion: V1.Version,
+					EvidenceIDs:    emptyIDs,
+				}
+				if _, _, _, err := Apply(nil, 1, d, actor); !errors.Is(err, ErrNoEvidence) {
+					t.Errorf("Apply(nil -> %s, actor=%s, len=%d): err = %v; want ErrNoEvidence",
+						target, actor, len(emptyIDs), err)
+				}
+				// Transitions from every starting level to every target level with 0 evidence fail.
+				for _, start := range levels {
+					prev := Verdict{
+						ID:             10,
+						EntityID:       1,
+						Level:          start,
+						Status:         Active,
+						RuleID:         RuleAutomated,
+						RulesetVersion: V1.Version,
+						AsOf:           at(0),
+						EvidenceIDs:    []int64{1},
+					}
+					if _, _, _, err := Apply(&prev, 1, d, actor); !errors.Is(err, ErrNoEvidence) {
+						t.Errorf("Apply(%s -> %s, actor=%s, len=%d): err = %v; want ErrNoEvidence",
+							start, target, actor, len(emptyIDs), err)
+					}
+				}
+			}
+		}
+
+		// Reinstating/activating a verdict with 0 evidence is rejected.
+		for _, emptyIDs := range [][]int64{nil, {}} {
+			revoked := Verdict{
+				ID:             11,
+				EntityID:       1,
+				Level:          target,
+				Status:         Revoked,
+				RuleID:         RuleHumanConfirmed,
+				RulesetVersion: V1.Version,
+				AsOf:           at(1),
+				EvidenceIDs:    emptyIDs,
+			}
+			if _, _, err := SetStatus(revoked, Active, "analyst-1", "attempt activate without evidence"); !errors.Is(err, ErrNoEvidence) {
+				t.Errorf("SetStatus(Revoked -> Active, level=%s, len=%d): err = %v; want ErrNoEvidence",
+					target, len(emptyIDs), err)
+			}
+		}
+	}
+
+	// Stored evidence that has no active rows at as_of resolves to unknown (never suspicious/malicious).
+	expiring := lookalike(1, at(0), ptr(at(2)))
+	dExpired := mustDecide(t, []evidence.Evidence{expiring}, at(2))
+	if dExpired.Level != signal.Unknown || dExpired.RuleID != RuleNoActiveEvidence {
+		t.Fatalf("all-expired evidence got %+v; want unknown/%s", dExpired, RuleNoActiveEvidence)
+	}
+
+	// Valid level transitions when backed by stored evidence:
+	// unknown (expired) -> suspicious -> malicious -> benign -> unknown (all expired).
+	v, _, changed, err := Apply(nil, 1, dExpired, EngineActor)
+	if err != nil || !changed || v.Level != signal.Unknown {
+		t.Fatalf("initial unknown verdict: v=%+v changed=%v err=%v", v, changed, err)
+	}
+	ev := []evidence.Evidence{expiring, lookalike(2, at(3), ptr(at(10)))}
+	v, _, changed, err = Apply(&v, 1, mustDecide(t, ev, at(4)), EngineActor)
+	if err != nil || !changed || v.Level != signal.Suspicious {
+		t.Fatalf("unknown -> suspicious: v=%+v changed=%v err=%v", v, changed, err)
+	}
+	cMal := confirm(3, at(5), signal.Malicious)
+	cMal.ExpiresAt = ptr(at(10))
+	ev = append(ev, cMal)
+	v, _, changed, err = Apply(&v, 1, mustDecide(t, ev, at(6)), "analyst-1")
+	if err != nil || !changed || v.Level != signal.Malicious {
+		t.Fatalf("suspicious -> malicious: v=%+v changed=%v err=%v", v, changed, err)
+	}
+	cBen := confirm(4, at(7), signal.Benign)
+	cBen.ExpiresAt = ptr(at(10))
+	ev = append(ev, cBen)
+	v, _, changed, err = Apply(&v, 1, mustDecide(t, ev, at(8)), "analyst-1")
+	if err != nil || !changed || v.Level != signal.Benign {
+		t.Fatalf("malicious -> benign: v=%+v changed=%v err=%v", v, changed, err)
+	}
+	v, _, changed, err = Apply(&v, 1, mustDecide(t, ev, at(10)), EngineActor)
+	if err != nil || !changed || v.Level != signal.Unknown || v.RuleID != RuleNoActiveEvidence {
+		t.Fatalf("benign -> unknown on expiry: v=%+v changed=%v err=%v", v, changed, err)
+	}
+}
+
+func TestEvidenceExpiryBoundaries(t *testing.T) {
+	exp := at(10)
+	ev := []evidence.Evidence{lookalike(1, at(0), ptr(exp))}
+
+	// Check as_of < expires_at, as_of == expires_at, and as_of > expires_at
+	// including 1-nanosecond boundaries and non-UTC timezone representations.
+	cet := time.FixedZone("CET", 2*3600)
+	cases := []struct {
+		name     string
+		asOf     time.Time
+		wantLvl  signal.Internal
+		wantRule string
+		wantCat  string
+	}{
+		{"well before expiry", exp.Add(-time.Hour), signal.Suspicious, RuleAutomated, "impersonation_asset"},
+		{"1ns before expiry", exp.Add(-time.Nanosecond), signal.Suspicious, RuleAutomated, "impersonation_asset"},
+		{"1ns before expiry non-UTC", exp.Add(-time.Nanosecond).In(cet), signal.Suspicious, RuleAutomated, "impersonation_asset"},
+		{"exactly at expiry", exp, signal.Unknown, RuleNoActiveEvidence, ""},
+		{"exactly at expiry non-UTC", exp.In(cet), signal.Unknown, RuleNoActiveEvidence, ""},
+		{"1ns after expiry", exp.Add(time.Nanosecond), signal.Unknown, RuleNoActiveEvidence, ""},
+		{"well after expiry", exp.Add(time.Hour), signal.Unknown, RuleNoActiveEvidence, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := mustDecide(t, ev, tc.asOf)
+			if d.Level != tc.wantLvl || d.RuleID != tc.wantRule || d.Category != tc.wantCat {
+				t.Fatalf("Decide(as_of=%v) = %+v; want level=%s rule=%s cat=%q",
+					tc.asOf, d, tc.wantLvl, tc.wantRule, tc.wantCat)
+			}
+			if !slices.Equal(d.EvidenceIDs, []int64{1}) {
+				t.Fatalf("EvidenceIDs = %v; want [1]", d.EvidenceIDs)
+			}
+		})
+	}
+
+	// Expired human confirmation is excluded at as_of == expires_at and > expires_at,
+	// falling back to active automated evidence.
+	humanExp := confirm(2, at(1), signal.Malicious)
+	humanExp.ExpiresAt = ptr(exp)
+	mixed := []evidence.Evidence{lookalike(1, at(0), nil), humanExp}
+
+	if d := mustDecide(t, mixed, exp.Add(-time.Nanosecond)); d.Level != signal.Malicious || d.RuleID != RuleHumanConfirmed {
+		t.Fatalf("as_of < expires_at (mixed): got %+v; want malicious/%s", d, RuleHumanConfirmed)
+	}
+	for _, asOf := range []time.Time{exp, exp.Add(time.Nanosecond)} {
+		if d := mustDecide(t, mixed, asOf); d.Level != signal.Suspicious || d.RuleID != RuleAutomated {
+			t.Fatalf("as_of=%v (mixed): got %+v; want suspicious/%s", asOf, d, RuleAutomated)
+		}
+	}
+
+	// Wall-clock independence: calling with the same as_of at different wall-clock
+	// times produces byte-for-byte identical output (even for past or far-future as_of).
+	for _, fixedAsOf := range []time.Time{
+		exp.Add(-time.Second),
+		exp,
+		time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC),
+	} {
+		d1 := mustDecide(t, mixed, fixedAsOf)
+		time.Sleep(10 * time.Millisecond)
+		d2 := mustDecide(t, mixed, fixedAsOf)
+		b1, err := json.Marshal(d1)
+		if err != nil {
+			t.Fatalf("marshal d1: %v", err)
+		}
+		b2, err := json.Marshal(d2)
+		if err != nil {
+			t.Fatalf("marshal d2: %v", err)
+		}
+		if !bytes.Equal(b1, b2) {
+			t.Fatalf("wall-clock affected Decide(as_of=%v):\nfirst:  %s\nsecond: %s", fixedAsOf, b1, b2)
 		}
 	}
 }

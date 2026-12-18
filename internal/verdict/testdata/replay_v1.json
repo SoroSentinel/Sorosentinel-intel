@@ -55,5 +55,198 @@
       {"id": 30, "entity_id": 10, "source_kind": "heuristic", "detector": "D-FLAGS-RISK", "evidence_class": "onchain-pattern", "category": "issuer_flags", "observed_at": "2026-10-24T00:00:00Z"}
     ],
     "want": {"level": "unknown", "rule_id": "R-INFORMATIONAL-ONLY", "category": "", "evidence_ids": [30]}
+  },
+  {
+    "name": "active suspicious disputed retains level and dispute flag across recompute",
+    "ruleset_version": "2026.10.1",
+    "as_of": "2026-10-20T00:00:00Z",
+    "evidence": [
+      {"id": 40, "entity_id": 20, "source_kind": "heuristic", "detector": "D-ASSET-LOOKALIKE", "evidence_class": "onchain-pattern", "category": "impersonation_asset", "observed_at": "2026-10-19T00:00:00Z"}
+    ],
+    "transitions": [
+      {"action": "dispute", "actor": "analyst-1", "reason": "dispute ticket 101"},
+      {
+        "action": "recompute",
+        "actor": "engine",
+        "as_of": "2026-10-22T00:00:00Z",
+        "evidence": [
+          {"id": 41, "entity_id": 20, "source_kind": "heuristic", "detector": "D-HOMEDOMAIN-MISMATCH", "evidence_class": "domain", "category": "home_domain_mismatch", "observed_at": "2026-10-21T00:00:00Z"}
+        ]
+      }
+    ],
+    "want": {
+      "level": "suspicious",
+      "rule_id": "R-AUTOMATED",
+      "category": "home_domain_mismatch",
+      "evidence_ids": [40, 41],
+      "status": "active",
+      "disputed": true,
+      "public_signal": "caution",
+      "as_of": "2026-10-22T00:00:00Z"
+    }
+  },
+  {
+    "name": "active malicious disputed then revoked",
+    "ruleset_version": "2026.10.1",
+    "as_of": "2026-10-22T00:00:00Z",
+    "evidence": [
+      {"id": 50, "entity_id": 21, "source_kind": "heuristic", "detector": "D-ASSET-LOOKALIKE", "evidence_class": "onchain-pattern", "category": "impersonation_asset", "observed_at": "2026-10-19T00:00:00Z"},
+      {"id": 51, "entity_id": 21, "source_kind": "curated", "detector": "D-CURATED", "evidence_class": "human", "category": "impersonation_asset", "observed_at": "2026-10-20T00:00:00Z", "confirmed_level": "malicious", "confirmed_by": "analyst-1"}
+    ],
+    "transitions": [
+      {"action": "dispute", "actor": "analyst-2", "reason": "dispute ticket 102"},
+      {"action": "revoke", "actor": "analyst-2", "reason": "overturned on dispute review"}
+    ],
+    "want": {
+      "level": "malicious",
+      "rule_id": "R-HUMAN-CONFIRMED",
+      "category": "impersonation_asset",
+      "evidence_ids": [50, 51],
+      "status": "revoked",
+      "disputed": true,
+      "public_signal": "no_signals",
+      "as_of": "2026-10-22T00:00:00Z"
+    }
+  },
+  {
+    "name": "revoked verdict stays revoked across new evidence recompute",
+    "ruleset_version": "2026.10.1",
+    "as_of": "2026-10-20T00:00:00Z",
+    "evidence": [
+      {"id": 60, "entity_id": 22, "source_kind": "heuristic", "detector": "D-ASSET-LOOKALIKE", "evidence_class": "onchain-pattern", "category": "impersonation_asset", "observed_at": "2026-10-19T00:00:00Z"}
+    ],
+    "transitions": [
+      {"action": "revoke", "actor": "analyst-1", "reason": "false positive"},
+      {
+        "action": "recompute",
+        "actor": "engine",
+        "as_of": "2026-10-23T00:00:00Z",
+        "evidence": [
+          {"id": 61, "entity_id": 22, "source_kind": "heuristic", "detector": "D-HOMEDOMAIN-MISMATCH", "evidence_class": "domain", "category": "home_domain_mismatch", "observed_at": "2026-10-22T00:00:00Z"}
+        ]
+      }
+    ],
+    "want": {
+      "level": "suspicious",
+      "rule_id": "R-AUTOMATED",
+      "category": "home_domain_mismatch",
+      "evidence_ids": [60, 61],
+      "status": "revoked",
+      "disputed": false,
+      "public_signal": "no_signals",
+      "as_of": "2026-10-23T00:00:00Z"
+    }
+  },
+  {
+    "name": "revoked verdict cleared and reinstated returns to active high_caution",
+    "ruleset_version": "2026.10.1",
+    "as_of": "2026-10-22T00:00:00Z",
+    "evidence": [
+      {"id": 70, "entity_id": 23, "source_kind": "heuristic", "detector": "D-ASSET-LOOKALIKE", "evidence_class": "onchain-pattern", "category": "impersonation_asset", "observed_at": "2026-10-19T00:00:00Z"},
+      {"id": 71, "entity_id": 23, "source_kind": "curated", "detector": "D-CURATED", "evidence_class": "human", "category": "impersonation_asset", "observed_at": "2026-10-21T00:00:00Z", "confirmed_level": "malicious", "confirmed_by": "analyst-1"}
+    ],
+    "transitions": [
+      {"action": "dispute", "actor": "analyst-2", "reason": "dispute ticket 103"},
+      {"action": "revoke", "actor": "analyst-2", "reason": "temporary hold"},
+      {"action": "clear_dispute", "actor": "analyst-2", "reason": "dispute resolved"},
+      {"action": "reinstate", "actor": "analyst-2", "reason": "confirmed again on review"}
+    ],
+    "want": {
+      "level": "malicious",
+      "rule_id": "R-HUMAN-CONFIRMED",
+      "category": "impersonation_asset",
+      "evidence_ids": [70, 71],
+      "status": "active",
+      "disputed": false,
+      "public_signal": "high_caution",
+      "as_of": "2026-10-22T00:00:00Z"
+    }
+  },
+  {
+    "name": "expired human malicious decays to active automated suspicious at expiry boundary",
+    "ruleset_version": "2026.10.1",
+    "as_of": "2026-10-25T00:00:00Z",
+    "evidence": [
+      {"id": 80, "entity_id": 24, "source_kind": "heuristic", "detector": "D-ASSET-LOOKALIKE", "evidence_class": "onchain-pattern", "category": "impersonation_asset", "observed_at": "2026-10-19T00:00:00Z"},
+      {"id": 81, "entity_id": 24, "source_kind": "curated", "detector": "D-CURATED", "evidence_class": "human", "category": "impersonation_asset", "observed_at": "2026-10-20T00:00:00Z", "expires_at": "2026-11-01T00:00:00Z", "confirmed_level": "malicious", "confirmed_by": "analyst-1"}
+    ],
+    "transitions": [
+      {"action": "recompute", "actor": "engine", "as_of": "2026-11-01T00:00:00Z"}
+    ],
+    "want": {
+      "level": "suspicious",
+      "rule_id": "R-AUTOMATED",
+      "category": "impersonation_asset",
+      "evidence_ids": [80, 81],
+      "status": "active",
+      "disputed": false,
+      "public_signal": "caution",
+      "as_of": "2026-11-01T00:00:00Z"
+    }
+  },
+  {
+    "name": "expired automated evidence decays active verdict to unknown",
+    "ruleset_version": "2026.10.1",
+    "as_of": "2026-10-20T00:00:00Z",
+    "evidence": [
+      {"id": 90, "entity_id": 25, "source_kind": "heuristic", "detector": "D-ASSET-LOOKALIKE", "evidence_class": "onchain-pattern", "category": "impersonation_asset", "observed_at": "2026-10-19T00:00:00Z", "expires_at": "2026-10-25T00:00:00Z"}
+    ],
+    "transitions": [
+      {"action": "recompute", "actor": "engine", "as_of": "2026-10-25T00:00:00Z"}
+    ],
+    "want": {
+      "level": "unknown",
+      "rule_id": "R-NO-ACTIVE-EVIDENCE",
+      "category": "",
+      "evidence_ids": [90],
+      "status": "active",
+      "disputed": false,
+      "public_signal": "no_signals",
+      "as_of": "2026-10-25T00:00:00Z"
+    }
+  },
+  {
+    "name": "expired superseding automated evidence restores human benign",
+    "ruleset_version": "2026.10.1",
+    "as_of": "2026-10-23T00:00:00Z",
+    "evidence": [
+      {"id": 100, "entity_id": 26, "source_kind": "curated", "detector": "D-CURATED", "evidence_class": "human", "category": "impersonation_asset", "observed_at": "2026-10-20T00:00:00Z", "confirmed_level": "benign", "confirmed_by": "analyst-2"},
+      {"id": 101, "entity_id": 26, "source_kind": "heuristic", "detector": "D-HOMEDOMAIN-MISMATCH", "evidence_class": "domain", "category": "home_domain_mismatch", "observed_at": "2026-10-22T00:00:00Z", "expires_at": "2026-10-26T00:00:00Z"}
+    ],
+    "transitions": [
+      {"action": "recompute", "actor": "engine", "as_of": "2026-10-26T00:00:00Z"}
+    ],
+    "want": {
+      "level": "benign",
+      "rule_id": "R-HUMAN-CONFIRMED",
+      "category": "impersonation_asset",
+      "evidence_ids": [100, 101],
+      "status": "active",
+      "disputed": false,
+      "public_signal": "consistent",
+      "as_of": "2026-10-26T00:00:00Z"
+    }
+  },
+  {
+    "name": "disputed verdict with expired evidence decays level but keeps dispute flag",
+    "ruleset_version": "2026.10.1",
+    "as_of": "2026-10-20T00:00:00Z",
+    "evidence": [
+      {"id": 110, "entity_id": 27, "source_kind": "heuristic", "detector": "D-ASSET-LOOKALIKE", "evidence_class": "onchain-pattern", "category": "impersonation_asset", "observed_at": "2026-10-19T00:00:00Z", "expires_at": "2026-10-25T00:00:00Z"}
+    ],
+    "transitions": [
+      {"action": "dispute", "actor": "analyst-1", "reason": "dispute ticket 104"},
+      {"action": "recompute", "actor": "engine", "as_of": "2026-10-26T00:00:00Z"}
+    ],
+    "want": {
+      "level": "unknown",
+      "rule_id": "R-NO-ACTIVE-EVIDENCE",
+      "category": "",
+      "evidence_ids": [110],
+      "status": "active",
+      "disputed": true,
+      "public_signal": "no_signals",
+      "as_of": "2026-10-26T00:00:00Z"
+    }
   }
 ]
