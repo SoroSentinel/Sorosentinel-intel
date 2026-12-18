@@ -251,3 +251,78 @@ func TestRPCBackoffAndRetryAfter(t *testing.T) {
 		})
 	}
 }
+
+func TestRPCErrorHandlingMatrix(t *testing.T) {
+	t.Run("HTTP 429", func(t *testing.T) {
+		c := serve(t, Config{}, func(w http.ResponseWriter, _ request, _ map[string]any) {
+			w.WriteHeader(http.StatusTooManyRequests)
+		})
+		c.sleep = func(context.Context, time.Duration) error { return nil }
+		if _, err := c.Range(context.Background()); !errors.Is(err, ErrBadResponse) {
+			t.Fatalf("err = %v, want %v", err, ErrBadResponse)
+		}
+	})
+
+	t.Run("HTTP 503", func(t *testing.T) {
+		c := serve(t, Config{}, func(w http.ResponseWriter, _ request, _ map[string]any) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		})
+		c.sleep = func(context.Context, time.Duration) error { return nil }
+		if _, err := c.Range(context.Background()); !errors.Is(err, ErrBadResponse) {
+			t.Fatalf("err = %v, want %v", err, ErrBadResponse)
+		}
+	})
+
+	t.Run("JSON-RPC -32603", func(t *testing.T) {
+		c := serve(t, Config{}, func(w http.ResponseWriter, req request, _ map[string]any) {
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"error":{"code":-32603,"message":"internal error"}}`, req.ID)
+		})
+		_, err := c.Ledgers(context.Background(), 1, 1)
+		var rpcErr *Error
+		if !errors.As(err, &rpcErr) || rpcErr.Code != -32603 || rpcErr.Message != "internal error" {
+			t.Fatalf("err = %v, want *rpc.Error(-32603)", err)
+		}
+	})
+
+	t.Run("truncated JSON body", func(t *testing.T) {
+		c := serve(t, Config{}, func(w http.ResponseWriter, req request, _ map[string]any) {
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"status":`, req.ID)
+		})
+		if _, err := c.Range(context.Background()); !errors.Is(err, ErrBadResponse) {
+			t.Fatalf("err = %v, want %v", err, ErrBadResponse)
+		}
+	})
+
+	t.Run("context cancellation", func(t *testing.T) {
+		release := make(chan struct{})
+		defer close(release)
+		c := serve(t, Config{}, func(w http.ResponseWriter, _ request, _ map[string]any) {
+			<-release
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := c.Range(ctx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want %v", err, context.Canceled)
+		}
+	})
+
+	t.Run("empty result fields", func(t *testing.T) {
+		c := serve(t, Config{}, func(w http.ResponseWriter, req request, _ map[string]any) {
+			reply(w, req.ID, `{}`)
+		})
+		if _, err := c.NetworkPassphrase(context.Background()); !errors.Is(err, ErrBadResponse) {
+			t.Errorf("NetworkPassphrase err = %v, want %v", err, ErrBadResponse)
+		}
+		if _, err := c.Range(context.Background()); !errors.Is(err, ErrBadResponse) {
+			t.Errorf("Range err = %v, want %v", err, ErrBadResponse)
+		}
+		if _, err := c.Ledgers(context.Background(), 1, 1); !errors.Is(err, ErrBadResponse) {
+			t.Errorf("Ledgers err = %v, want %v", err, ErrBadResponse)
+		}
+		// Valid G... account to exercise getLedgerEntries empty result.
+		validAcct := "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"
+		if _, _, err := c.HomeDomain(context.Background(), validAcct); !errors.Is(err, ErrBadResponse) {
+			t.Errorf("HomeDomain err = %v, want %v", err, ErrBadResponse)
+		}
+	})
+}

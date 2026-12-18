@@ -648,6 +648,34 @@ func address(id xdr.AccountId) (string, error) {
 	return a, nil
 }
 
+// NormalizeMuxedAccount extracts the underlying G... account from an
+// xdr.MuxedAccount and preserves any muxed memo ID separately.
+func NormalizeMuxedAccount(m xdr.MuxedAccount) (account string, memoID uint64, hasMemo bool, err error) {
+	switch m.Type {
+	case xdr.CryptoKeyTypeKeyTypeEd25519:
+		account, err = address(m.ToAccountId())
+		if err != nil {
+			return "", 0, false, err
+		}
+	case xdr.CryptoKeyTypeKeyTypeMuxedEd25519:
+		if m.Med25519 == nil {
+			return "", 0, false, fmt.Errorf("%w: muxed account missing body", ErrUnknownXDR)
+		}
+		account, err = address(m.ToAccountId())
+		if err != nil {
+			return "", 0, false, err
+		}
+		memoID = uint64(m.Med25519.Id)
+		hasMemo = true
+	default:
+		return "", 0, false, fmt.Errorf("%w: unknown muxed account type %v", ErrUnknownXDR, m.Type)
+	}
+	if _, err := entity.NormalizeKey(entity.Account, account); err != nil {
+		return "", 0, false, fmt.Errorf("%w: account: %v", ErrInvalidData, err)
+	}
+	return account, memoID, hasMemo, nil
+}
+
 // AccountKey returns the base64 XDR LedgerKey of a G... account, for RPC
 // getLedgerEntries.
 func AccountKey(account string) (string, error) {

@@ -398,3 +398,76 @@ func TestMemoryCheckpointOnlyAdvancesByOne(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestIngestDetectsLedgerGap(t *testing.T) {
+	// Consecutive N (100) then N+1 (101) advances checkpoint cleanly.
+	f := newFake(xdrtest.Chain(100, 101, nil))
+	cp, sink := ingest.NewMemoryCheckpoint(), &recordSink{}
+	in := newIngester(t, f.client(t), cp, sink, 100)
+	if err := drain(in); err != nil {
+		t.Fatalf("consecutive ingest: %v", err)
+	}
+	if got := last(t, cp); got != 101 {
+		t.Fatalf("checkpoint = %d, want 101", got)
+	}
+	if got := fmt.Sprint(sink.seqs()); got != "[100 101]" {
+		t.Fatalf("delivered %s, want [100 101]", got)
+	}
+
+	// Feeding N+2 (103) without N+1 (102) returns an explicit gap error and
+	// halts without advancing checkpoint to 103.
+	l103 := xdrtest.Ledger{Seq: 103, Prev: xdrtest.Hash(102)}
+	f.put(l103.Seq, xdrtest.Hash(l103.Seq), l103.Bytes())
+
+	err := drain(in)
+	if !errors.Is(err, ingest.ErrGap) || !ingest.IsHalt(err) || ingest.HaltKind(err) != ingest.HaltGap {
+		t.Fatalf("gap err = %v, want halt ErrGap", err)
+	}
+	if got := last(t, cp); got != 101 {
+		t.Fatalf("checkpoint after gap = %d, want 101", got)
+	}
+	if got := fmt.Sprint(sink.seqs()); got != "[100 101]" {
+		t.Fatalf("delivered after gap = %s, want [100 101]", got)
+	}
+}
+
+func TestIngestIdempotentReplay(t *testing.T) {
+	f := newFake(xdrtest.Chain(100, 102, lookalikeOps()))
+	src := f.client(t)
+	cp, sink := ingest.NewMemoryCheckpoint(), &recordSink{}
+
+	first := newIngester(t, src, cp, sink, 100)
+	if err := drain(first); err != nil {
+		t.Fatalf("initial ingest: %v", err)
+	}
+	first.Close()
+	if got := last(t, cp); got != 102 {
+		t.Fatalf("checkpoint = %d, want 102", got)
+	}
+
+	// Restarting with StartLedger <= checkpoint (100 <= 102) is a clean no-op:
+	// 0 duplicate writes and checkpoint does not regress.
+	second := newIngester(t, src, cp, sink, 100)
+	if n, err := second.Step(context.Background()); err != nil || n != 0 {
+		t.Fatalf("replay step = %d, %v, want 0, nil", n, err)
+	}
+	if got := fmt.Sprint(sink.seqs()); got != "[100 101 102]" {
+		t.Fatalf("delivered after replay = %s, want [100 101 102]", got)
+	}
+	if got := last(t, cp); got != 102 {
+		t.Fatalf("checkpoint after replay = %d, want 102", got)
+	}
+
+	// Subsequent ledger 103 is ingested once without re-delivering <= 102.
+	l103 := xdrtest.Ledger{Seq: 103, Prev: xdrtest.Hash(102)}
+	f.put(l103.Seq, xdrtest.Hash(l103.Seq), l103.Bytes())
+	if err := drain(second); err != nil {
+		t.Fatalf("post-replay ingest: %v", err)
+	}
+	if got := fmt.Sprint(sink.seqs()); got != "[100 101 102 103]" {
+		t.Fatalf("delivered = %s, want [100 101 102 103]", got)
+	}
+	if got := last(t, cp); got != 103 {
+		t.Fatalf("checkpoint = %d, want 103", got)
+	}
+}
