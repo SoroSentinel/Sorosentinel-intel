@@ -285,6 +285,7 @@ func (f *fakeDomains) HomeDomain(_ context.Context, account string) (string, boo
 // fakeFetcher serves stellar.toml bodies by URL.
 type fakeFetcher struct {
 	bodies map[string]string
+	errs   map[string]error
 	urls   []string
 	err    error
 	onGet  func()
@@ -294,6 +295,9 @@ func (f *fakeFetcher) Get(_ context.Context, url string) (fetcher.Result, error)
 	f.urls = append(f.urls, url)
 	if f.onGet != nil {
 		f.onGet()
+	}
+	if err, ok := f.errs[url]; ok && err != nil {
+		return fetcher.Result{}, err
 	}
 	if f.err != nil {
 		return fetcher.Result{}, f.err

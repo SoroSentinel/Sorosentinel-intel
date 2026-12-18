@@ -74,11 +74,30 @@ func Apply(prev *Verdict, entityID int64, d Decision, actor string) (next Verdic
 			return *prev, Event{}, false, nil
 		}
 	}
+	var from *Verdict
+	if prev != nil {
+		cp := *prev
+		cp.EvidenceIDs = slices.Clone(prev.EvidenceIDs)
+		from = &cp
+	}
 	reason := ""
 	if d.NeedsReview {
 		reason = "needs_review"
 	}
-	return next, Event{EntityID: entityID, From: prev, To: next, Actor: actor, Reason: reason}, true, nil
+	return next, Event{EntityID: entityID, From: from, To: next, Actor: actor, Reason: reason}, true, nil
+}
+
+// PublicSignal maps v to its public signal name. A revoked verdict resolves
+// to no_signals while keeping its stored internal level for audit history.
+func (v Verdict) PublicSignal() (signal.Public, error) {
+	switch v.Status {
+	case Revoked:
+		return signal.NoSignals, nil
+	case Active:
+		return signal.ToPublic(v.Level)
+	default:
+		return "", errors.New("verdict: unknown status")
+	}
 }
 
 // SetDisputed records that a verdict is (or no longer is) under dispute. The
@@ -87,6 +106,7 @@ func SetDisputed(prev Verdict, disputed bool, actor, reason string) (Verdict, Ev
 	if actor == "" || actor == EngineActor {
 		return Verdict{}, Event{}, errors.New("verdict: disputes are set by an analyst")
 	}
+	prev.EvidenceIDs = slices.Clone(prev.EvidenceIDs)
 	next := prev
 	next.EvidenceIDs = slices.Clone(prev.EvidenceIDs)
 	next.Disputed = disputed
@@ -101,6 +121,7 @@ func SetStatus(prev Verdict, status Status, actor, reason string) (Verdict, Even
 	if status != Active && status != Revoked {
 		return Verdict{}, Event{}, errors.New("verdict: unknown status")
 	}
+	prev.EvidenceIDs = slices.Clone(prev.EvidenceIDs)
 	next := prev
 	next.EvidenceIDs = slices.Clone(prev.EvidenceIDs)
 	next.Status = status

@@ -244,3 +244,116 @@ func rank(l signal.Internal) int {
 	}
 	return -1
 }
+
+// ReplayCase is one entity's evidence set evaluated at AsOf when comparing
+// two ruleset versions.
+type ReplayCase struct {
+	EntityID int64
+	AsOf     time.Time
+	Evidence []evidence.Evidence
+}
+
+// DiffKind classifies how an entity's decided level changed between two rulesets.
+type DiffKind string
+
+const (
+	DiffAdded   DiffKind = "added"   // unknown -> non-unknown
+	DiffRemoved DiffKind = "removed" // non-unknown -> unknown
+	DiffChanged DiffKind = "changed" // non-unknown -> different non-unknown
+)
+
+// EntityDiff records a single entity whose decided level differs between vA and vB.
+type EntityDiff struct {
+	EntityID  int64
+	Kind      DiffKind
+	FromLevel signal.Internal
+	ToLevel   signal.Internal
+	FromRule  string
+	ToRule    string
+}
+
+// RulesetDiff summarizes how a replay batch's decisions change from VersionA to VersionB.
+type RulesetDiff struct {
+	VersionA  string
+	VersionB  string
+	Evaluated int
+	Added     int
+	Removed   int
+	Changed   int
+	Unchanged int
+	Diffs     []EntityDiff // sorted ascending by EntityID
+}
+
+// DiffRulesets replays cases against vA and vB without side effects and returns
+// deterministic counts and per-entity diffs sorted by EntityID.
+func DiffRulesets(cases []ReplayCase, vA, vB Ruleset) (RulesetDiff, error) {
+	if err := vA.Validate(); err != nil {
+		return RulesetDiff{}, err
+	}
+	if err := vB.Validate(); err != nil {
+		return RulesetDiff{}, err
+	}
+	out := RulesetDiff{
+		VersionA:  vA.Version,
+		VersionB:  vB.Version,
+		Evaluated: len(cases),
+		Diffs:     []EntityDiff{},
+	}
+	seen := make(map[int64]bool, len(cases))
+	for _, c := range cases {
+		dA, err := Decide(c.Evidence, c.AsOf, vA)
+		if err != nil {
+			return RulesetDiff{}, err
+		}
+		dB, err := Decide(c.Evidence, c.AsOf, vB)
+		if err != nil {
+			return RulesetDiff{}, err
+		}
+		entityID := c.EntityID
+		if entityID == 0 {
+			entityID = c.Evidence[0].EntityID
+		} else if entityID != c.Evidence[0].EntityID {
+			return RulesetDiff{}, fmt.Errorf("verdict: replay case entity %d does not match evidence entity %d", entityID, c.Evidence[0].EntityID)
+		}
+		if seen[entityID] {
+			return RulesetDiff{}, fmt.Errorf("verdict: duplicate replay case for entity %d", entityID)
+		}
+		seen[entityID] = true
+
+		if dA.Level == dB.Level {
+			out.Unchanged++
+			continue
+		}
+		var kind DiffKind
+		switch {
+		case dA.Level == signal.Unknown:
+			kind = DiffAdded
+			out.Added++
+		case dB.Level == signal.Unknown:
+			kind = DiffRemoved
+			out.Removed++
+		default:
+			kind = DiffChanged
+			out.Changed++
+		}
+		out.Diffs = append(out.Diffs, EntityDiff{
+			EntityID:  entityID,
+			Kind:      kind,
+			FromLevel: dA.Level,
+			ToLevel:   dB.Level,
+			FromRule:  dA.RuleID,
+			ToRule:    dB.RuleID,
+		})
+	}
+	slices.SortFunc(out.Diffs, func(a, b EntityDiff) int {
+		switch {
+		case a.EntityID < b.EntityID:
+			return -1
+		case a.EntityID > b.EntityID:
+			return 1
+		default:
+			return 0
+		}
+	})
+	return out, nil
+}

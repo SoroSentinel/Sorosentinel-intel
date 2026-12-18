@@ -308,6 +308,9 @@ func (p *Pipeline) homeDomain(ctx context.Context, r *ledgerRun, id int64, key, 
 			// Shutdown, not an observation about the domain.
 			return ctx.Err()
 		}
+		if ferr != nil {
+			r.log.Error("home-domain fetch failed", "detector", homedomain.Code, "domain", norm, "err", ferr)
+		}
 		in.Fetch = homedomain.Fetch{URL: url, FinalURL: res.FinalURL, Status: res.Status, Body: res.Body,
 			Err: ferr, FetchedAt: p.cfg.Now().UTC()}
 	}
