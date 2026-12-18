@@ -4,10 +4,13 @@
 package evidence
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/signal"
@@ -86,9 +89,23 @@ type New struct {
 	ExpiresAt    *time.Time // nil = does not expire
 	ArtifactRefs []string   // object-store keys of write-once raw artifacts
 
+	// PayloadSHA256 is an optional caller-supplied lowercase hex SHA-256 digest
+	// of Payload. When set, Validate verifies it matches PayloadHash().
+	PayloadSHA256 string
+
 	// Human confirmation (D-CURATED only): the analyst-decided level and who decided.
 	ConfirmedLevel signal.Internal
 	ConfirmedBy    string
+}
+
+// PayloadHash returns the lowercase hex SHA-256 digest of n.Payload, or "" if
+// Payload is empty.
+func (n New) PayloadHash() string {
+	if len(n.Payload) == 0 {
+		return ""
+	}
+	sum := sha256.Sum256(n.Payload)
+	return hex.EncodeToString(sum[:])
 }
 
 // Evidence is a stored row as the verdict engine sees it.
@@ -101,10 +118,56 @@ type Evidence struct {
 	Detector       string          `json:"detector"`
 	Class          Class           `json:"evidence_class"`
 	Category       string          `json:"category"`
+	PayloadSHA256  string          `json:"payload_sha256,omitempty"`
 	ObservedAt     time.Time       `json:"observed_at"`
 	ExpiresAt      *time.Time      `json:"expires_at,omitempty"`
 	ConfirmedLevel signal.Internal `json:"confirmed_level,omitempty"` // empty unless a human confirmation
 	ConfirmedBy    string          `json:"confirmed_by,omitempty"`
+}
+
+// Validate checks write-once immutability invariants on a stored evidence
+// record: entity, source kind, detector taxonomy, payload digest, and as_of
+// (observed_at) timestamp must all be present and valid.
+func (e Evidence) Validate() error {
+	if e.EntityID <= 0 {
+		return errors.New("evidence: entity_id is required")
+	}
+	if !e.SourceKind.Valid() {
+		return fmt.Errorf("evidence: invalid source_kind %q", e.SourceKind)
+	}
+	if !detectorRe.MatchString(e.Detector) {
+		return fmt.Errorf("evidence: invalid detector %q", e.Detector)
+	}
+	if !classRe.MatchString(string(e.Class)) {
+		return fmt.Errorf("evidence: invalid class %q", e.Class)
+	}
+	if !categoryRe.MatchString(e.Category) {
+		return fmt.Errorf("evidence: invalid category %q", e.Category)
+	}
+	if !isSHA256Hex(e.PayloadSHA256) {
+		return errors.New("evidence: payload_sha256 must be a 64-character lowercase hex SHA-256 digest")
+	}
+	if e.ObservedAt.IsZero() {
+		return errors.New("evidence: observed_at is required")
+	}
+	if e.ExpiresAt != nil && !e.ExpiresAt.After(e.ObservedAt) {
+		return errors.New("evidence: expires_at must be after observed_at")
+	}
+	if (e.ConfirmedLevel == "") != (e.ConfirmedBy == "") {
+		return errors.New("evidence: confirmed_level and confirmed_by go together")
+	}
+	if e.ConfirmedLevel != "" {
+		if e.Detector != DetectorCurated {
+			return errors.New("evidence: only D-CURATED rows carry a confirmation")
+		}
+		if _, err := signal.ToPublic(e.ConfirmedLevel); err != nil {
+			return fmt.Errorf("evidence: %w", err)
+		}
+		if len(e.ConfirmedBy) > maxConfirmedByLen {
+			return errors.New("evidence: confirmed_by too long")
+		}
+	}
+	return nil
 }
 
 // IsConfirmation reports whether e is a human confirmation record.
@@ -137,9 +200,17 @@ func (n New) Validate() error {
 	if len(n.Payload) == 0 || len(n.Payload) > MaxPayloadBytes {
 		return errors.New("evidence: payload missing or too large")
 	}
-	var obj map[string]json.RawMessage
+	var obj map[string]any
 	if err := json.Unmarshal(n.Payload, &obj); err != nil || obj == nil {
 		return errors.New("evidence: payload must be a JSON object")
+	}
+	if key, found := findPIIKey(obj); found {
+		return fmt.Errorf("evidence: public evidence payload must not contain PII field %q", key)
+	}
+	if n.PayloadSHA256 != "" {
+		if !isSHA256Hex(n.PayloadSHA256) || n.PayloadSHA256 != n.PayloadHash() {
+			return errors.New("evidence: payload_sha256 does not match payload")
+		}
 	}
 	if n.ObservedAt.IsZero() {
 		return errors.New("evidence: observed_at is required")
@@ -173,4 +244,62 @@ func (n New) Validate() error {
 		}
 	}
 	return nil
+}
+
+// piiPayloadKeys lists field names reserved for reporter/user PII that must
+// never enter the public write-once evidence store (AGENTS.md §7).
+var piiPayloadKeys = map[string]struct{}{
+	"email":            {},
+	"reporter_email":   {},
+	"contact_email":    {},
+	"phone":            {},
+	"phone_number":     {},
+	"ip":               {},
+	"ip_address":       {},
+	"reporter_ip":      {},
+	"user_agent":       {},
+	"reporter_name":    {},
+	"full_name":        {},
+	"first_name":       {},
+	"last_name":        {},
+	"ssn":              {},
+	"home_address":     {},
+	"street_address":   {},
+	"pii":              {},
+	"reporter_pii":     {},
+	"reporter_contact": {},
+}
+
+func findPIIKey(v any) (string, bool) {
+	switch x := v.(type) {
+	case map[string]any:
+		for k, val := range x {
+			if _, banned := piiPayloadKeys[strings.ToLower(strings.TrimSpace(k))]; banned {
+				return k, true
+			}
+			if key, found := findPIIKey(val); found {
+				return key, true
+			}
+		}
+	case []any:
+		for _, elem := range x {
+			if key, found := findPIIKey(elem); found {
+				return key, true
+			}
+		}
+	}
+	return "", false
+}
+
+func isSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
 }
