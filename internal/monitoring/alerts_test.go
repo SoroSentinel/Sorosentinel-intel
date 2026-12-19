@@ -566,3 +566,76 @@ func TestDetectorMetricsCountersAndBoundedLabels(t *testing.T) {
 		}
 	}
 }
+
+// TestSnapshotAgeAlertFiresAtHalfMaxAge pins BUILD_PLAN_SOLID S1: an operator is
+// paged once the newest snapshot is half of the clients' max age old, which
+// leaves the other half to publish before any Guard client goes stale.
+func TestSnapshotAgeAlertFiresAtHalfMaxAge(t *testing.T) {
+	a := monitoring.ByID(monitoring.SnapshotAgeHalfMax)
+	if a == nil {
+		t.Fatalf("no %s rule in the table", monitoring.SnapshotAgeHalfMax)
+	}
+	half := monitoring.ClientMaxAge / 2
+	window, err := time.ParseDuration(a.Window)
+	if err != nil {
+		t.Fatalf("window %q: %v", a.Window, err)
+	}
+	if window != half {
+		t.Errorf("window = %s, want half of the %s client max age (%s)", window, monitoring.ClientMaxAge, half)
+	}
+	if got := monitoring.SnapshotAgeWindow(900 * time.Second); got != "450s" {
+		t.Errorf("SnapshotAgeWindow(900s) = %q, want 450s", got)
+	}
+	if !a.Absent || a.Msg != "snapshot published" || a.Component != "intel-worker" {
+		t.Errorf("%s must be an absence rule on the worker's publish line, got absent=%v msg=%q component=%q",
+			a.ID, a.Absent, a.Msg, a.Component)
+	}
+	if a.Severity != monitoring.Page {
+		t.Errorf("%s severity = %s, want page: clients go stale if nobody acts", a.ID, a.Severity)
+	}
+	if a.Filter() != `jsonPayload.msg="snapshot published"` {
+		t.Errorf("%s filter = %q", a.ID, a.Filter())
+	}
+
+	// The generated policy carries the same numbers an operator will see.
+	var policy map[string]any
+	for _, p := range monitoring.Policies() {
+		if p["userLabels"].(map[string]string)["alert_id"] == a.ID {
+			policy = p
+		}
+	}
+	if policy == nil {
+		t.Fatalf("no generated policy for %s", a.ID)
+	}
+	cond := policy["conditions"].([]any)[0].(map[string]any)
+	absent, ok := cond["conditionAbsent"].(map[string]any)
+	if !ok {
+		t.Fatalf("%s policy has no conditionAbsent: %v", a.ID, cond)
+	}
+	if absent["duration"] != "1800s" {
+		t.Errorf("duration = %v, want 1800s (half of 3600 s)", absent["duration"])
+	}
+	if absent["filter"] != `metric."logging.googleapis.com/user/intel_snapshot_age_half_max_age"` {
+		t.Errorf("filter = %v", absent["filter"])
+	}
+	agg := absent["aggregations"].([]any)[0].(map[string]any)
+	if agg["alignmentPeriod"] != "1800s" {
+		t.Errorf("alignment period = %v, want 1800s", agg["alignmentPeriod"])
+	}
+	if trigger := absent["trigger"].(map[string]any); trigger["count"] != 1 {
+		t.Errorf("trigger count = %v, want 1", trigger["count"])
+	}
+	labels := policy["userLabels"].(map[string]string)
+	if labels["severity"] != "page" || labels["runbook"] != runbookPath+"#snapshot-age-half-max-age" {
+		t.Errorf("labels = %v", labels)
+	}
+
+	// It must fire before clients go stale, and the interval heartbeat must still
+	// be the earlier warning at the default publish interval.
+	stale := monitoring.ByID(monitoring.SnapshotStale)
+	staleWindow, _ := time.ParseDuration(stale.Window)
+	if window >= monitoring.ClientMaxAge || staleWindow > window {
+		t.Errorf("windows out of order: stale %s, half max age %s, max age %s",
+			staleWindow, window, monitoring.ClientMaxAge)
+	}
+}

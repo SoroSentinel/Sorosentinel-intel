@@ -4,6 +4,7 @@ All notable changes to this repository. Versions follow [Semantic Versioning](ht
 
 ## [Unreleased]
 
+- Monitoring: `SNAPSHOT_AGE_HALF_MAX_AGE` pages when no snapshot has been published for half of the Guard clients' max age (1800 s at the 3600 s default), with its runbook section and regenerated `deploy/monitoring/` files (BUILD_PLAN_SOLID S1, #233).
 - Docs site: measurements page updated with the effects coverage after Guard added DEX offers and claimable balances (mainnet `NC-OPERATION-EFFECTS` 68% → 41%).
 - Docs site: "Check in SoroSentinel links" page documenting the playground link format, `sorosentinel link` and `checkUrl()` (BUILD_PLAN_SOLID S5 step 1).
 - Snapshot publishing implemented: `cmd/snapshot-verify` (offline verification against a pinned key) and `scripts/publish-snapshot.sh` (verify, compare version with the live release asset, upload only if higher, refuse CI), per the runbook's contract (BUILD_PLAN_SOLID S1 step 2; host and token still gated by G2/G3).

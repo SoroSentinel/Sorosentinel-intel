@@ -358,6 +358,37 @@ who raised the interval above 300 s has made this alert fire by configuration.
 Change the interval or the window, and say which in the ticket, so the next
 person does not hunt for a fault that was a setting.
 
+## SNAPSHOT_AGE_HALF_MAX_AGE — The newest snapshot is half way to the clients' max age
+<a id="snapshot-age-half-max-age"></a>
+
+**Rule:** absence rule on `intel_snapshot_age_half_max_age`, a second counter on
+the worker's `snapshot published` line. If no datapoint arrives within 1800 s,
+the policy fires. The window is half of `ClientMaxAge` in
+`internal/monitoring/alerts.go` (3600 s, mirroring Guard's
+`DEFAULT_MAX_AGE_SECONDS`, whose product value is still `TODO(verify)`).
+
+**What happened.** The newest published snapshot is at least half of the
+clients' max age old. `SNAPSHOT_STALE` should already have fired at 600 s. This
+is the line after which Guard clients reach their max-age refusal within the
+remaining 1800 s if nothing publishes (`BUILD_PLAN_SOLID.md` S1). Treat it as
+the deadline, not as a second copy of the first alert.
+
+**First move.** Work the `SNAPSHOT_STALE` section first if it is still open.
+The goal here is one good publish before the clients' max age runs out, so check
+the publish loop's failures for the whole window:
+
+```sh
+gcloud logging read 'jsonPayload.alert_id="SNAPSHOT_PUBLISH_FAILED" OR jsonPayload.alert_id="SNAPSHOT_SIGN_FAILED"' \
+  --project=PROJECT_ID --freshness=30m --order=desc --limit 20 \
+  --format='table(timestamp, jsonPayload.alert_id, jsonPayload.err)'
+```
+
+**If the max age changes.** Guard's default and this window move together.
+Change `ClientMaxAge`, run `make gen-alerts`, and commit the regenerated
+`deploy/monitoring/` files with the table; `make test` fails if they disagree.
+At the 900 s proposed in `BUILD_PLAN_SOLID.md` the window is 450 s, which is
+earlier than `SNAPSHOT_STALE`, so revisit that rule's 600 s in the same change.
+
 ## INGEST_LAG — Ingestion has made no progress
 <a id="ingest-lag"></a>
 

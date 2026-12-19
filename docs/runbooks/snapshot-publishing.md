@@ -35,7 +35,7 @@ Verified in code on 2026-12-03:
 | Key id pattern | `[a-z0-9-]{1,64}` | `internal/snapshot/snapshot.go` |
 | Key file | one PEM PKCS#8 Ed25519 block, regular file, at most 4 KiB, mode 0600; anything else is refused with an error that never contains key bytes | `internal/snapshot/keyfile.go` |
 | Client max age | 3600 s default in Guard, marked `TODO: confirm the product value`; `BUILD_PLAN_SOLID.md` proposes 900 s | `packages/core/src/intel/snapshot.ts` (`DEFAULT_MAX_AGE_SECONDS`) |
-| Alerts | a signing failure is its own alert; the heartbeat fires at twice the interval (600 s at the 5 min default) | `deploy/monitoring/alert-policies.json`, `docs/runbooks/oncall-alerts.md` |
+| Alerts | a signing failure is its own alert; the heartbeat fires at twice the interval (600 s at the 5 min default), and a second one at half the client max age (1800 s at 3600 s) | `deploy/monitoring/alert-policies.json`, `docs/runbooks/oncall-alerts.md` |
 
 Publishing is a loop inside `intel-worker`, not a separate job. The worker must
 hold the network's writer lock, so run exactly one worker per network.
@@ -140,6 +140,10 @@ snapshot is never partially trusted.
 - **Alerts.** `SNAPSHOT_SIGN_FAILED` means the signing call failed, so no
   snapshot exists at all — not a slow publish. The heartbeat alert fires when
   publishing stops or slows beyond twice the interval (600 s at the default).
+  `SNAPSHOT_AGE_HALF_MAX_AGE` fires when no snapshot has been published for
+  half of the clients' max age (1800 s at 3600 s), the point after which clients
+  go stale unless something publishes; its window follows `ClientMaxAge` in
+  `internal/monitoring/alerts.go`, so change it with Guard's default.
   Both are described in [`oncall-alerts.md`](oncall-alerts.md); the deploy
   policies are in `deploy/monitoring/alert-policies.json`.
 - **A host down for a day** leaves every client stale. Recovery is restarting
