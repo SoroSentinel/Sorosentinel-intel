@@ -702,3 +702,101 @@ func TestContractUpgradeRecomputesVerdict(t *testing.T) {
 		t.Fatal("upgraded WASM scan evidence must have a distinct fingerprint")
 	}
 }
+
+// TestInformationalIndicatorsNeverEscalate covers issue #150: every
+// informational scan indicator alone or in any combination must keep the
+// internal verdict at Unknown (public no_signals) while still storing evidence
+// with wasm_sha256 and ruleset_version.
+func TestInformationalIndicatorsNeverEscalate(t *testing.T) {
+	const (
+		wasmHash       = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+		rulesetVersion = "2026.10.1"
+	)
+	asOf := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
+
+	combos := []struct {
+		name  string
+		codes []string
+	}{
+		{"upgradeable_only", []string{"S-UPGRADEABLE"}},
+		{"cross_call_only", []string{"S-CROSS-CALL"}},
+		{"creates_contracts_only", []string{"S-CREATES-CONTRACTS"}},
+		{"old_sdk_only", []string{"S-OLD-SDK"}},
+		{"no_spec_only", []string{"S-NO-SPEC"}},
+		{"sep41_deviation_only", []string{"S-SEP41-DEVIATION"}},
+		{"upgradeable_and_cross_call", []string{"S-UPGRADEABLE", "S-CROSS-CALL"}},
+		{"all_informational_combined", []string{
+			"S-UPGRADEABLE",
+			"S-CREATES-CONTRACTS",
+			"S-CROSS-CALL",
+			"S-NO-SPEC",
+			"S-OLD-SDK",
+			"S-SEP41-DEVIATION",
+		}},
+	}
+
+	for _, tc := range combos {
+		t.Run(tc.name, func(t *testing.T) {
+			inds := make([]scanevidence.Indicator, 0, len(tc.codes))
+			for _, code := range tc.codes {
+				inds = append(inds, scanevidence.Indicator{
+					Code:          code,
+					Informational: true,
+				})
+			}
+			rep := scanevidence.ScanReport{
+				WasmSHA256:     wasmHash,
+				RulesetVersion: rulesetVersion,
+				Indicators:     inds,
+				NotChecked:     []string{"NC-AUTH-CHECKS"},
+				ClaimedMeta:    scanevidence.ClaimedMeta{SpecPresent: true, SDKVersion: "21.0.0"},
+			}
+			raw, err := json.Marshal(rep)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+
+			parsed, err := scanevidence.Parse(raw)
+			if err != nil {
+				t.Fatalf("Parse failed: %v", err)
+			}
+
+			ev, err := scanevidence.Transform(parsed, entity.Public, asOf)
+			if err != nil {
+				t.Fatalf("Transform failed: %v", err)
+			}
+			if ev.MaxLevel != signal.Unknown {
+				t.Fatalf("MaxLevel = %s, want %s", ev.MaxLevel, signal.Unknown)
+			}
+			pub, err := signal.ToPublic(ev.MaxLevel)
+			if err != nil || pub != signal.NoSignals {
+				t.Fatalf("ToPublic(%s) = %s, %v; want %s", ev.MaxLevel, pub, err, signal.NoSignals)
+			}
+
+			gotHash, ok := ev.Fact("wasm_sha256")
+			if !ok || gotHash != wasmHash {
+				t.Errorf("wasm_sha256 fact = %q (%v), want %q", gotHash, ok, wasmHash)
+			}
+			gotRuleset, ok := ev.Fact("ruleset_version")
+			if !ok || gotRuleset != rulesetVersion {
+				t.Errorf("ruleset_version fact = %q (%v), want %q", gotRuleset, ok, rulesetVersion)
+			}
+
+			st := newUpgradeStore()
+			res, err := scanevidence.Ingest(context.Background(), st, raw, wasmHash, entity.Public, asOf, 100, verdict.V1)
+			if err != nil {
+				t.Fatalf("Ingest failed: %v", err)
+			}
+			if len(st.evidences) != 1 {
+				t.Fatalf("stored evidence count = %d, want 1", len(st.evidences))
+			}
+			if res.Verdict.Level != signal.Unknown {
+				t.Fatalf("Verdict.Level = %s, want %s", res.Verdict.Level, signal.Unknown)
+			}
+			pubVerdict, err := signal.ToPublic(res.Verdict.Level)
+			if err != nil || pubVerdict != signal.NoSignals {
+				t.Fatalf("public verdict = %s, %v; want %s", pubVerdict, err, signal.NoSignals)
+			}
+		})
+	}
+}

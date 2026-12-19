@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -455,4 +456,119 @@ func TestPipelineLazyEntityCreation(t *testing.T) {
 	if len(h.st.events) != 1 {
 		t.Errorf("verdict events = %d, want 1", len(h.st.events))
 	}
+}
+
+func TestPipelineIdempotency(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("repeated_event_then_conflicting_event", func(t *testing.T) {
+		h := newHarness(t)
+		f1 := facts(100, usdc(lookIssuer))
+
+		// 1. First processing of ledger 100 flags USDC:lookIssuer and writes 1 verdict_events row.
+		if err := h.p.Ledger(ctx, f1); err != nil {
+			t.Fatalf("initial ledger 100: %v", err)
+		}
+		first := *h.st.verdictOf(entity.Testnet, "USDC:"+lookIssuer)
+		first.EvidenceIDs = slices.Clone(first.EvidenceIDs)
+		if first.Status != verdict.Active || first.Level != signal.Suspicious || first.Category != assetlookalike.Category {
+			t.Fatalf("first verdict = %+v", first)
+		}
+		if !first.AsOf.Equal(t0) {
+			t.Fatalf("first as_of = %v; want %v", first.AsOf, t0)
+		}
+		if len(h.st.entities) != 1 || len(h.st.rows) != 1 || len(h.st.events) != 1 {
+			t.Fatalf("after first run: entities=%d rows=%d events=%d; want 1, 1, 1",
+				len(h.st.entities), len(h.st.rows), len(h.st.events))
+		}
+
+		// 2. Re-feeding the exact same ledger event at a later clock time must produce
+		// identical entity state, keep as_of unchanged, and still have 1 verdict_events row.
+		h.clk.t = t0.Add(5 * time.Minute)
+		if err := h.p.Ledger(ctx, f1); err != nil {
+			t.Fatalf("replay ledger 100: %v", err)
+		}
+		second := h.st.verdictOf(entity.Testnet, "USDC:"+lookIssuer)
+		if second == nil ||
+			second.Status != first.Status ||
+			second.Level != first.Level ||
+			second.RuleID != first.RuleID ||
+			second.Category != first.Category ||
+			second.RulesetVersion != first.RulesetVersion ||
+			!slices.Equal(second.EvidenceIDs, first.EvidenceIDs) {
+			t.Fatalf("entity verdict mutated on replay:\ngot  = %+v\nwant = %+v", second, first)
+		}
+		if !second.AsOf.Equal(t0) {
+			t.Fatalf("replay mutated as_of from %v to %v", t0, second.AsOf)
+		}
+		if len(h.st.entities) != 1 || len(h.st.rows) != 1 || len(h.st.events) != 1 {
+			t.Fatalf("after replay: entities=%d rows=%d events=%d; want 1, 1, 1",
+				len(h.st.entities), len(h.st.rows), len(h.st.events))
+		}
+
+		// 3. Processing a new conflicting event (issuer sets a home_domain whose
+		// stellar.toml contradicts the asset) appends a second verdict_events row.
+		tConflict := t0.Add(10 * time.Minute)
+		h.clk.t = tConflict
+		h.fet.bodies[tomlURL] = tomlListing("EURC", lookIssuer)
+		f2 := facts(101, nil, xdrcompat.HomeDomain{Account: lookIssuer, Domain: "example.org"})
+		if err := h.p.Ledger(ctx, f2); err != nil {
+			t.Fatalf("conflicting ledger 101: %v", err)
+		}
+		if len(h.st.events) != 2 {
+			t.Fatalf("verdict_events after conflicting event = %d; want 2", len(h.st.events))
+		}
+		after := h.st.verdictOf(entity.Testnet, "USDC:"+lookIssuer)
+		if after == nil || after.Category != homedomain.Category || !after.AsOf.Equal(tConflict) || len(after.EvidenceIDs) != 2 {
+			t.Fatalf("verdict after conflicting event = %+v", after)
+		}
+		ev2 := h.st.events[1]
+		if ev2.From == nil || ev2.From.Category != assetlookalike.Category || ev2.To.Category != homedomain.Category {
+			t.Fatalf("second verdict_events row = %+v", ev2)
+		}
+
+		// 4. Re-feeding the second ledger event is also idempotent.
+		h.clk.t = t0.Add(15 * time.Minute)
+		if err := h.p.Ledger(ctx, f2); err != nil {
+			t.Fatalf("replay ledger 101: %v", err)
+		}
+		if len(h.st.events) != 2 {
+			t.Fatalf("verdict_events after second replay = %d; want 2", len(h.st.events))
+		}
+		if got := h.st.verdictOf(entity.Testnet, "USDC:"+lookIssuer); !got.AsOf.Equal(tConflict) {
+			t.Fatalf("second replay mutated as_of from %v to %v", tConflict, got.AsOf)
+		}
+	})
+
+	t.Run("restart_replay_with_homedomain_is_idempotent", func(t *testing.T) {
+		h := newHarness(t)
+		h.dom.domains[lookIssuer] = "example.org"
+		h.fet.bodies[tomlURL] = tomlListing("EURC", lookIssuer)
+		f := facts(100, usdc(lookIssuer))
+
+		if err := h.p.Ledger(ctx, f); err != nil {
+			t.Fatalf("initial ledger 100: %v", err)
+		}
+		if len(h.st.rows) != 2 || len(h.st.events) != 1 {
+			t.Fatalf("after initial run: rows=%d events=%d; want 2, 1", len(h.st.rows), len(h.st.events))
+		}
+
+		// Construct a fresh Pipeline on the same store (simulating crash before checkpoint)
+		// and re-feed the same ledger event at a later clock time.
+		h.clk.t = t0.Add(5 * time.Minute)
+		restarted, err := New(ctx, h.p.cfg, h.st, h.dom, h.fet)
+		if err != nil {
+			t.Fatalf("restart pipeline: %v", err)
+		}
+		restarted.wait = h.p.wait
+		if err := restarted.Ledger(ctx, f); err != nil {
+			t.Fatalf("restarted replay ledger 100: %v", err)
+		}
+		if len(h.st.rows) != 2 || len(h.st.events) != 1 {
+			t.Fatalf("after restart replay: rows=%d events=%d; want 2, 1", len(h.st.rows), len(h.st.events))
+		}
+		if v := h.st.verdictOf(entity.Testnet, "USDC:"+lookIssuer); !v.AsOf.Equal(t0) {
+			t.Fatalf("restart replay mutated as_of from %v to %v", t0, v.AsOf)
+		}
+	})
 }

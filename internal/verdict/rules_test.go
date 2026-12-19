@@ -901,3 +901,170 @@ func TestNoWallClockInVerdictLogic(t *testing.T) {
 		t.Fatal("no non-test .go files found in internal/verdict")
 	}
 }
+
+func TestVerdictPermutationInvariance(t *testing.T) {
+	// Generate all n! permutations of a slice without mutating the source.
+	var permute func(items []evidence.Evidence, yield func([]evidence.Evidence))
+	permute = func(items []evidence.Evidence, yield func([]evidence.Evidence)) {
+		buf := slices.Clone(items)
+		var gen func(k int)
+		gen = func(k int) {
+			if k == 1 {
+				yield(slices.Clone(buf))
+				return
+			}
+			gen(k - 1)
+			for i := 0; i < k-1; i++ {
+				if k%2 == 0 {
+					buf[i], buf[k-1] = buf[k-1], buf[i]
+				} else {
+					buf[0], buf[k-1] = buf[k-1], buf[0]
+				}
+				gen(k - 1)
+			}
+		}
+		gen(len(buf))
+	}
+
+	communityReport := evidence.Evidence{
+		ID: 6, EntityID: 1, SourceKind: evidence.Community,
+		Detector: evidence.DetectorCommunityReport, Class: evidence.ClassCommunity,
+		Category: "impersonation_asset", ObservedAt: at(2),
+	}
+
+	scenarios := []struct {
+		name     string
+		asOf     time.Time
+		evidence []evidence.Evidence
+	}{
+		{
+			name: "mixed_benign_superseded_same_timestamp_expired_informational",
+			asOf: at(4),
+			evidence: []evidence.Evidence{
+				confirm(1, at(1), signal.Benign),
+				lookalike(2, at(2), nil),
+				homeDomain(3, at(2)), // same timestamp as ID 2; tie-broken by ID
+				flagsRisk(4, at(3)),
+				lookalike(5, at(0), ptr(at(2))), // expired at asOf
+			},
+		},
+		{
+			name: "mixed_malicious_and_benign_confirmations_with_automated",
+			asOf: at(5),
+			evidence: []evidence.Evidence{
+				lookalike(1, at(0), nil),
+				confirm(2, at(1), signal.Benign),
+				confirm(3, at(2), signal.Malicious),
+				homeDomain(4, at(3)),
+				flagsRisk(5, at(4)),
+			},
+		},
+		{
+			name: "mixed_automated_community_informational_and_future",
+			asOf: at(3),
+			evidence: []evidence.Evidence{
+				lookalike(1, at(1), nil),
+				homeDomain(2, at(2)),
+				flagsRisk(3, at(2)),
+				communityReport,
+				confirm(7, at(5), signal.Malicious), // observed after asOf
+			},
+		},
+	}
+
+	for _, sc := range scenarios {
+		t.Run(sc.name, func(t *testing.T) {
+			want := mustDecide(t, sc.evidence, sc.asOf)
+			if !slices.IsSorted(want.EvidenceIDs) {
+				t.Fatalf("baseline EvidenceIDs not sorted: %v", want.EvidenceIDs)
+			}
+			count := 0
+			permute(sc.evidence, func(perm []evidence.Evidence) {
+				count++
+				got := mustDecide(t, perm, sc.asOf)
+				if got.Level != want.Level ||
+					got.RuleID != want.RuleID ||
+					got.Category != want.Category ||
+					got.NeedsReview != want.NeedsReview ||
+					got.RulesetVersion != want.RulesetVersion ||
+					!got.AsOf.Equal(want.AsOf) ||
+					!slices.Equal(got.EvidenceIDs, want.EvidenceIDs) {
+					t.Fatalf("permutation #%d diverged:\ngot  = %+v\nwant = %+v", count, got, want)
+				}
+			})
+			// 5! = 120 permutations per scenario.
+			if count != 120 {
+				t.Fatalf("tested %d permutations; want 120", count)
+			}
+		})
+	}
+}
+
+func TestVerdictRulesetVersionDispatch(t *testing.T) {
+	// Registry map lists supported versions and every registered ruleset is valid.
+	versions := SupportedRulesetVersions()
+	if !slices.Contains(versions, V1.Version) {
+		t.Fatalf("SupportedRulesetVersions() = %v; missing %q", versions, V1.Version)
+	}
+	if len(versions) != len(rulesets) {
+		t.Fatalf("SupportedRulesetVersions() len = %d; registry len = %d", len(versions), len(rulesets))
+	}
+	for ver, rs := range rulesets {
+		if rs.Version != ver {
+			t.Errorf("registry key %q != ruleset version %q", ver, rs.Version)
+		}
+		if err := rs.Validate(); err != nil {
+			t.Errorf("registered ruleset %q invalid: %v", ver, err)
+		}
+	}
+
+	// Current supported version dispatches cleanly and reproduces Decide(V1).
+	ev := []evidence.Evidence{lookalike(1, at(0), nil), homeDomain(2, at(1))}
+	rs, err := Lookup(V1.Version)
+	if err != nil {
+		t.Fatalf("Lookup(%q): %v", V1.Version, err)
+	}
+	if rs.Version != V1.Version || len(rs.Detectors) != len(V1.Detectors) {
+		t.Fatalf("Lookup(%q) returned %+v", V1.Version, rs)
+	}
+	want := mustDecide(t, ev, at(2))
+	got, err := Replay(ev, at(2), V1.Version)
+	if err != nil {
+		t.Fatalf("Replay(%q): %v", V1.Version, err)
+	}
+	if got.Level != want.Level || got.RuleID != want.RuleID || got.Category != want.Category ||
+		got.RulesetVersion != V1.Version || !slices.Equal(got.EvidenceIDs, want.EvidenceIDs) {
+		t.Fatalf("Replay(%q) = %+v; want %+v", V1.Version, got, want)
+	}
+
+	// Mutating the returned copy must not corrupt the registry.
+	delete(rs.Detectors, evidence.DetectorAssetLookalike)
+	fresh, err := Lookup(V1.Version)
+	if err != nil {
+		t.Fatalf("second Lookup(%q): %v", V1.Version, err)
+	}
+	if _, ok := fresh.Detectors[evidence.DetectorAssetLookalike]; !ok {
+		t.Fatal("mutating Lookup result corrupted registry")
+	}
+
+	// Unknown, older, future, and malformed versions fail explicitly with
+	// ErrUnsupportedRulesetVersion instead of silently applying V1.
+	unknownVersions := []string{
+		"",
+		"2025.01.1",
+		"2026.09.1",
+		"2026.10.0",
+		"2026.10.2",
+		"2099.12.1",
+		"v1",
+		V1.Version + " ",
+	}
+	for _, ver := range unknownVersions {
+		if _, err := Lookup(ver); !errors.Is(err, ErrUnsupportedRulesetVersion) {
+			t.Errorf("Lookup(%q) err = %v; want ErrUnsupportedRulesetVersion", ver, err)
+		}
+		if _, err := Replay(ev, at(2), ver); !errors.Is(err, ErrUnsupportedRulesetVersion) {
+			t.Errorf("Replay(%q) err = %v; want ErrUnsupportedRulesetVersion", ver, err)
+		}
+	}
+}

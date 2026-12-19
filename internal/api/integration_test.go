@@ -229,3 +229,64 @@ func TestPostgresLookupLimits(t *testing.T) {
 		t.Fatalf("%d results, %v", len(res), err)
 	}
 }
+
+// Revocation and expiry through the real projection and the real endpoint: a
+// zero-amount approve is never listed, an allowance whose live_until_ledger is
+// before the covered ledger is listed as expired, and one that ends exactly on
+// the covered ledger is still live.
+func TestPostgresAllowancesRevokeAndExpiry(t *testing.T) {
+	ctx := context.Background()
+	st := store.New(freshDB(t))
+	h := newServer(t, st, "", nil)
+	owner := gKey(1)
+	row := func(spender byte, amount string, expiration uint32) store.Allowance {
+		return store.Allowance{Owner: owner, Token: cKey(4), Spender: gKey(spender), Amount: amount, ExpirationLedger: expiration}
+	}
+	project := func(seq uint32, rows ...store.Allowance) {
+		t.Helper()
+		if err := st.ProjectAllowances(ctx, entity.Public, seq, rows); err != nil {
+			t.Fatalf("ledger %d: %v", seq, err)
+		}
+	}
+	type result struct {
+		amount  string
+		expired bool
+	}
+	check := func(coveredTo uint32, want map[string]result) {
+		t.Helper()
+		rec := do(t, h, "GET", allowancesPath(owner, ""), "", nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status %d: %s", rec.Code, rec.Body)
+		}
+		var got AllowancesResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.CoveredTo == nil || *got.CoveredTo != coveredTo || len(got.Allowances) != len(want) {
+			t.Fatalf("covered_to %v, allowances %+v; want covered_to %d and %d entries", got.CoveredTo, got.Allowances, coveredTo, len(want))
+		}
+		for _, a := range got.Allowances {
+			if w, ok := want[a.Spender]; !ok || a.Amount != w.amount || a.Expired != w.expired {
+				t.Errorf("allowance %+v, want %+v", a, w)
+			}
+		}
+	}
+
+	project(100,
+		row(2, "10", 0),    // never expires
+		row(3, "20", 99),   // ended before ledger 100
+		row(4, "30", 100),  // ends on the covered ledger: still live
+		row(5, "40", 5000), // far future
+		row(6, "50", 5000), // revoked below
+		row(7, "0", 5000),  // only ever a revocation
+	)
+	check(100, map[string]result{
+		gKey(2): {"10", false}, gKey(3): {"20", true}, gKey(4): {"30", false}, gKey(5): {"40", false}, gKey(6): {"50", false},
+	})
+	// One ledger later the allowance that ended on 100 has expired, and the
+	// revocation removes the other one.
+	project(101, row(6, "0", 5000))
+	check(101, map[string]result{
+		gKey(2): {"10", false}, gKey(3): {"20", true}, gKey(4): {"30", true}, gKey(5): {"40", false},
+	})
+}

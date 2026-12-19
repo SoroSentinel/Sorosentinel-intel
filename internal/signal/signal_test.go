@@ -2,8 +2,10 @@ package signal
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestPublicSignalNeverLeaksInternalLevels marshals the public signal for
@@ -81,5 +83,59 @@ func TestPublicNeverUsesInternalNames(t *testing.T) {
 		if p.Valid() {
 			t.Errorf("%q must not be a valid public signal", p)
 		}
+	}
+}
+
+// TestSignalAttributionRequired covers issue #178: every public signal must
+// carry non-empty as_of in RFC3339 UTC, method/source attribution,
+// methodology_url, and review_url (L4).
+func TestSignalAttributionRequired(t *testing.T) {
+	loc := time.FixedZone("UTC+2", 2*3600)
+	asOf := time.Date(2026, 11, 15, 14, 30, 0, 0, loc)
+	validAttr := Attribution{
+		AsOf:           asOf,
+		Method:         "D-HOME-DOMAIN",
+		Source:         "stellar.toml",
+		MethodologyURL: "https://sorosentinel.invalid/methodology",
+		ReviewURL:      "https://sorosentinel.invalid/review",
+	}
+
+	got, err := NewPublicSignal(Suspicious, validAttr)
+	if err != nil {
+		t.Fatalf("NewPublicSignal valid attribution failed: %v", err)
+	}
+	if got.Signal != Caution {
+		t.Errorf("Signal = %q, want %q", got.Signal, Caution)
+	}
+	if got.AsOf != "2026-11-15T12:30:00Z" || !strings.HasSuffix(got.AsOf, "Z") {
+		t.Errorf("AsOf = %q, want RFC3339 UTC 2026-11-15T12:30:00Z", got.AsOf)
+	}
+	if _, err := time.Parse(time.RFC3339, got.AsOf); err != nil {
+		t.Errorf("AsOf %q is not valid RFC3339: %v", got.AsOf, err)
+	}
+	if got.MethodologyURL != validAttr.MethodologyURL || got.ReviewURL != validAttr.ReviewURL {
+		t.Errorf("URLs = (%q, %q), want (%q, %q)", got.MethodologyURL, got.ReviewURL, validAttr.MethodologyURL, validAttr.ReviewURL)
+	}
+
+	invalidCases := []struct {
+		name string
+		mut  func(*Attribution)
+	}{
+		{"missing_as_of", func(a *Attribution) { a.AsOf = time.Time{} }},
+		{"missing_method_and_source", func(a *Attribution) { a.Method, a.Source = "", "" }},
+		{"missing_methodology_url", func(a *Attribution) { a.MethodologyURL = "" }},
+		{"http_methodology_url", func(a *Attribution) { a.MethodologyURL = "http://sorosentinel.invalid/methodology" }},
+		{"missing_review_url", func(a *Attribution) { a.ReviewURL = "" }},
+		{"http_review_url", func(a *Attribution) { a.ReviewURL = "http://sorosentinel.invalid/review" }},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			attr := validAttr
+			tc.mut(&attr)
+			if _, err := NewPublicSignal(Unknown, attr); !errors.Is(err, ErrMissingAttribution) {
+				t.Fatalf("case %s: want ErrMissingAttribution, got %v", tc.name, err)
+			}
+		})
 	}
 }

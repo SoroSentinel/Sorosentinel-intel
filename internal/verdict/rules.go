@@ -9,6 +9,7 @@ package verdict
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"time"
@@ -61,15 +62,43 @@ var V1 = Ruleset{
 	},
 }
 
+// ErrUnsupportedRulesetVersion is returned when replaying or looking up a
+// stored verdict whose ruleset_version is not present in the ruleset registry.
+var ErrUnsupportedRulesetVersion = errors.New("verdict: unsupported ruleset version")
+
 var rulesets = map[string]Ruleset{V1.Version: V1}
 
+// SupportedRulesetVersions returns the sorted list of registered ruleset
+// versions that can be used for verdict replay.
+func SupportedRulesetVersions() []string {
+	versions := make([]string, 0, len(rulesets))
+	for v := range rulesets {
+		versions = append(versions, v)
+	}
+	slices.Sort(versions)
+	return versions
+}
+
 // Lookup returns a known ruleset by version, for replaying stored verdicts.
+// Unknown versions fail with ErrUnsupportedRulesetVersion instead of silently
+// falling back to another ruleset.
 func Lookup(version string) (Ruleset, error) {
 	rs, ok := rulesets[version]
 	if !ok {
-		return Ruleset{}, fmt.Errorf("verdict: unknown ruleset %q", version)
+		return Ruleset{}, fmt.Errorf("%w: %q", ErrUnsupportedRulesetVersion, version)
 	}
+	rs.Detectors = maps.Clone(rs.Detectors)
 	return rs, nil
+}
+
+// Replay re-evaluates ev at asOf under the exact ruleset_version recorded on a
+// stored verdict. Unknown versions fail with ErrUnsupportedRulesetVersion.
+func Replay(ev []evidence.Evidence, asOf time.Time, rulesetVersion string) (Decision, error) {
+	rs, err := Lookup(rulesetVersion)
+	if err != nil {
+		return Decision{}, err
+	}
+	return Decide(ev, asOf, rs)
 }
 
 var versionRe = regexp.MustCompile(`^[0-9]{4}\.[0-9]{2}\.[0-9]+$`)

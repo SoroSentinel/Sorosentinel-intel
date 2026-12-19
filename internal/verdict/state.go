@@ -2,7 +2,9 @@ package verdict
 
 import (
 	"errors"
+	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/signal"
@@ -15,6 +17,14 @@ const (
 	Active  Status = "active"
 	Revoked Status = "revoked"
 )
+
+func (s Status) valid() bool {
+	return s == Active || s == Revoked
+}
+
+// ErrIllegalTransition is returned when a requested verdict status or dispute
+// state change is not permitted by the v1 state machine.
+var ErrIllegalTransition = errors.New("verdict: illegal state transition")
 
 // Actor recorded for engine decisions; analysts use their own id.
 const EngineActor = "engine"
@@ -93,7 +103,9 @@ func Apply(prev *Verdict, entityID int64, d Decision, actor string) (next Verdic
 	if d.NeedsReview {
 		reason = "needs_review"
 	}
-	return next, Event{EntityID: entityID, From: from, To: next, Actor: actor, Reason: reason}, true, nil
+	to := next
+	to.EvidenceIDs = slices.Clone(next.EvidenceIDs)
+	return next, Event{EntityID: entityID, From: from, To: to, Actor: actor, Reason: reason}, true, nil
 }
 
 // PublicSignal maps v to its public signal name. A revoked verdict resolves
@@ -112,36 +124,68 @@ func (v Verdict) PublicSignal() (signal.Public, error) {
 // SetDisputed records that a verdict is (or no longer is) under dispute. The
 // level is unchanged; resolving a dispute is a separate analyst decision.
 func SetDisputed(prev Verdict, disputed bool, actor, reason string) (Verdict, Event, error) {
-	if actor == "" || actor == EngineActor {
+	if strings.TrimSpace(actor) == "" || actor == EngineActor {
 		return Verdict{}, Event{}, errors.New("verdict: disputes are set by an analyst")
 	}
-	prev.EvidenceIDs = slices.Clone(prev.EvidenceIDs)
-	prev.SuppressedFingerprints = slices.Clone(prev.SuppressedFingerprints)
+	if !prev.Status.valid() {
+		return Verdict{}, Event{}, fmt.Errorf("%w: unknown current status %q", ErrIllegalTransition, prev.Status)
+	}
+	if prev.AsOf.IsZero() {
+		return Verdict{}, Event{}, fmt.Errorf("%w: missing verdict timestamp", ErrIllegalTransition)
+	}
+	if strings.TrimSpace(reason) == "" {
+		return Verdict{}, Event{}, fmt.Errorf("%w: reason is required", ErrIllegalTransition)
+	}
+	if prev.Disputed == disputed {
+		return Verdict{}, Event{}, fmt.Errorf("%w: disputed is already %t", ErrIllegalTransition, disputed)
+	}
+	if prev.Status == Revoked && disputed {
+		return Verdict{}, Event{}, fmt.Errorf("%w: cannot dispute a revoked verdict", ErrIllegalTransition)
+	}
+	from := prev
+	from.EvidenceIDs = slices.Clone(prev.EvidenceIDs)
+	from.SuppressedFingerprints = slices.Clone(prev.SuppressedFingerprints)
 	next := prev
 	next.EvidenceIDs = slices.Clone(prev.EvidenceIDs)
 	next.SuppressedFingerprints = slices.Clone(prev.SuppressedFingerprints)
 	next.Disputed = disputed
-	return next, Event{EntityID: prev.EntityID, From: &prev, To: next, Actor: actor, Reason: reason}, nil
+	to := next
+	to.EvidenceIDs = slices.Clone(next.EvidenceIDs)
+	to.SuppressedFingerprints = slices.Clone(next.SuppressedFingerprints)
+	return next, Event{EntityID: prev.EntityID, From: &from, To: to, Actor: actor, Reason: reason}, nil
 }
 
 // SetStatus revokes or reinstates a verdict. Revoked verdicts leave the snapshot.
 func SetStatus(prev Verdict, status Status, actor, reason string) (Verdict, Event, error) {
-	if actor == "" || actor == EngineActor {
+	if strings.TrimSpace(actor) == "" || actor == EngineActor {
 		return Verdict{}, Event{}, errors.New("verdict: status is set by an analyst")
 	}
-	if status != Active && status != Revoked {
-		return Verdict{}, Event{}, errors.New("verdict: unknown status")
+	if !prev.Status.valid() || !status.valid() {
+		return Verdict{}, Event{}, fmt.Errorf("%w: unknown status", ErrIllegalTransition)
+	}
+	if prev.AsOf.IsZero() {
+		return Verdict{}, Event{}, fmt.Errorf("%w: missing verdict timestamp", ErrIllegalTransition)
+	}
+	if strings.TrimSpace(reason) == "" {
+		return Verdict{}, Event{}, fmt.Errorf("%w: reason is required", ErrIllegalTransition)
+	}
+	if prev.Status == status {
+		return Verdict{}, Event{}, fmt.Errorf("%w: already %s", ErrIllegalTransition, status)
 	}
 	if status == Active && len(prev.EvidenceIDs) == 0 {
 		return Verdict{}, Event{}, ErrNoEvidence
 	}
-	prev.EvidenceIDs = slices.Clone(prev.EvidenceIDs)
-	prev.SuppressedFingerprints = slices.Clone(prev.SuppressedFingerprints)
+	from := prev
+	from.EvidenceIDs = slices.Clone(prev.EvidenceIDs)
+	from.SuppressedFingerprints = slices.Clone(prev.SuppressedFingerprints)
 	next := prev
 	next.EvidenceIDs = slices.Clone(prev.EvidenceIDs)
 	next.SuppressedFingerprints = slices.Clone(prev.SuppressedFingerprints)
 	next.Status = status
-	return next, Event{EntityID: prev.EntityID, From: &prev, To: next, Actor: actor, Reason: reason}, nil
+	to := next
+	to.EvidenceIDs = slices.Clone(next.EvidenceIDs)
+	to.SuppressedFingerprints = slices.Clone(next.SuppressedFingerprints)
+	return next, Event{EntityID: prev.EntityID, From: &from, To: to, Actor: actor, Reason: reason}, nil
 }
 
 // SuppressFingerprints records one or more evidence fingerprints suppressed by

@@ -45,7 +45,33 @@ var (
 	ErrBadResponse = errors.New("rpc: bad response")
 	// ErrTooLarge: the body exceeded MaxBodyBytes.
 	ErrTooLarge = errors.New("rpc: response too large")
+	// ErrLedgerOutOfRetention: the requested ledger is older than the oldest
+	// ledger the server still retains. Retrying cannot help; the range needs a
+	// backfill. It matches OutOfRetentionError and, like ingest.ErrGap, halts.
+	ErrLedgerOutOfRetention = errors.New("rpc: ledger is outside the server's retention window")
 )
+
+// codeInvalidRequest is the JSON-RPC code Stellar RPC answers getLedgers with
+// when startLedger is outside the ledgers it holds.
+const codeInvalidRequest = -32600
+
+// OutOfRetentionError is the typed form of ErrLedgerOutOfRetention. It carries
+// the requested ledger and the oldest ledger the server reported, so the
+// operator sees how far back the backfill has to reach.
+type OutOfRetentionError struct {
+	Requested, Oldest uint32
+}
+
+func (e *OutOfRetentionError) Error() string {
+	return fmt.Sprintf("rpc: ledger %d is older than the oldest retained ledger %d; backfill required", e.Requested, e.Oldest)
+}
+
+// Is makes errors.Is(err, ErrLedgerOutOfRetention) true.
+func (e *OutOfRetentionError) Is(target error) bool { return target == ErrLedgerOutOfRetention }
+
+// Unwrap reports the condition as ingest.ErrGap, the halting error for a ledger
+// the source no longer serves.
+func (e *OutOfRetentionError) Unwrap() error { return ingest.ErrGap }
 
 // Error is a JSON-RPC error object returned by the server.
 type Error struct {
@@ -249,7 +275,7 @@ func (c *Client) Ledgers(ctx context.Context, start, limit uint32) ([]ingest.Raw
 	}
 	p := ledgersParams{StartLedger: start, Pagination: pagination{Limit: limit}, XDRFormat: "base64"}
 	if err := c.call(ctx, "getLedgers", p, &r); err != nil {
-		return nil, err
+		return nil, c.classifyLedgersError(ctx, start, err)
 	}
 	if r.Ledgers == nil {
 		return nil, fmt.Errorf("%w: getLedgers: missing ledgers", ErrBadResponse)
@@ -269,6 +295,23 @@ func (c *Client) Ledgers(ctx context.Context, start, limit uint32) ([]ingest.Raw
 		out = append(out, ingest.RawLedger{Sequence: *l.Sequence, Hash: *l.Hash, Meta: meta})
 	}
 	return out, nil
+}
+
+// classifyLedgersError turns the server's out-of-range rejection of a getLedgers
+// request into OutOfRetentionError, but only when getHealth confirms the
+// requested ledger is older than the oldest retained one. The server's message
+// text is not parsed. Any other error, or a failing getHealth, is returned as
+// it was.
+func (c *Client) classifyLedgersError(ctx context.Context, start uint32, err error) error {
+	var rpcErr *Error
+	if !errors.As(err, &rpcErr) || rpcErr.Code != codeInvalidRequest {
+		return err
+	}
+	r, rangeErr := c.Range(ctx)
+	if rangeErr != nil || start >= r.Oldest {
+		return err
+	}
+	return &OutOfRetentionError{Requested: start, Oldest: r.Oldest}
 }
 
 // HomeDomain reads an account's current home_domain with getLedgerEntries

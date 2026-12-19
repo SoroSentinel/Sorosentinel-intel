@@ -151,3 +151,53 @@ func TestPublicWorkerRejectsTestnet(t *testing.T) {
 		t.Fatalf("public checkpoint present=%t err=%v", ok, err)
 	}
 }
+
+// futureSource serves ledger 1 as a valid ledger and ledger 2 as a meta whose
+// version this build does not know, the way a protocol upgrade would first show
+// up.
+type futureSource struct{}
+
+func (futureSource) NetworkPassphrase(context.Context) (string, error) {
+	return ingest.TestnetPassphrase, nil
+}
+func (futureSource) Range(context.Context) (ingest.Range, error) {
+	return ingest.Range{Oldest: 1, Latest: 2}, nil
+}
+func (futureSource) Ledgers(_ context.Context, start, _ uint32) ([]ingest.RawLedger, error) {
+	good := xdrtest.Ledger{Seq: 1, Prev: xdrtest.Hash(0)}.Bytes()
+	future := xdrtest.Ledger{Seq: 2, Prev: xdrtest.Hash(1)}.Bytes()
+	future[3] = 3 // LedgerCloseMeta v3
+	all := []ingest.RawLedger{
+		{Sequence: 1, Hash: fmt.Sprintf("%x", xdrtest.Hash(1)), Meta: good},
+		{Sequence: 2, Hash: fmt.Sprintf("%x", xdrtest.Hash(2)), Meta: future},
+	}
+	return all[start-1:], nil
+}
+
+// An unknown XDR version stops the ingest loop: exit code 1 and the alert line
+// with the unknown_xdr kind, with the checkpoint left on the last ledger that
+// was fully processed. Starting again meets the same ledger and halts again.
+func TestUnknownXDRVersionExitsNonZeroWithoutAdvancing(t *testing.T) {
+	cp := ingest.NewMemoryCheckpoint()
+	args := []string{"-network", "testnet", "-rpc-url", "https://rpc.example", "-start-ledger", "1", "-poll", "1ms"}
+	source := func(string) (ingest.Source, error) { return futureSource{}, nil }
+	for attempt := 1; attempt <= 2; attempt++ {
+		var stderr bytes.Buffer
+		if code := run(t.Context(), args, &stderr, cp, logSink{slog.New(slog.NewJSONHandler(&stderr, nil))}, source); code != 1 {
+			t.Fatalf("attempt %d: exit %d, want 1: %s", attempt, code, stderr.String())
+		}
+		var halt map[string]any
+		for _, line := range strings.Split(strings.TrimSpace(stderr.String()), "\n") {
+			var m map[string]any
+			if json.Unmarshal([]byte(line), &m) == nil && m["msg"] == "ingest halted" {
+				halt = m
+			}
+		}
+		if halt == nil || halt["halt"] != true || halt["halt_kind"] != ingest.HaltUnknownXDR || halt["alert"] == nil {
+			t.Fatalf("attempt %d: halt line = %v in %s", attempt, halt, stderr.String())
+		}
+		if seq, ok, err := cp.Last(t.Context(), entity.Testnet); err != nil || !ok || seq != 1 {
+			t.Fatalf("attempt %d: checkpoint = %d, %t, %v; want 1", attempt, seq, ok, err)
+		}
+	}
+}

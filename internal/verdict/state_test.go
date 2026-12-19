@@ -1,8 +1,10 @@
 package verdict
 
 import (
+	"errors"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/evidence"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/signal"
@@ -280,5 +282,184 @@ func TestRevokedVerdictPreservesAuditHistory(t *testing.T) {
 	bad.Status = Status("archived")
 	if _, err := bad.PublicSignal(); err == nil {
 		t.Fatal("PublicSignal accepted unknown status")
+	}
+}
+
+func TestVerdictStateTransitionsExhaustive(t *testing.T) {
+	baseVerdict := func(status Status, disputed bool) Verdict {
+		return Verdict{
+			ID:             7,
+			EntityID:       1,
+			Level:          signal.Suspicious,
+			Status:         status,
+			Disputed:       disputed,
+			Category:       "impersonation_asset",
+			RuleID:         RuleAutomated,
+			DecidedBy:      EngineActor,
+			RulesetVersion: V1.Version,
+			AsOf:           at(1),
+			EvidenceIDs:    []int64{1, 2},
+		}
+	}
+
+	type statusCase struct {
+		name        string
+		prevStatus  Status
+		prevDispute bool
+		target      Status
+		actor       string
+		reason      string
+		zeroAsOf    bool
+		wantErr     bool
+		wantIllegal bool
+	}
+
+	statusCases := []statusCase{
+		// Valid status transitions across all (status, disputed) states.
+		{name: "active/undisputed -> revoked", prevStatus: Active, prevDispute: false, target: Revoked, actor: "analyst-1", reason: "overturned"},
+		{name: "active/disputed -> revoked", prevStatus: Active, prevDispute: true, target: Revoked, actor: "analyst-1", reason: "dispute upheld"},
+		{name: "revoked/undisputed -> active", prevStatus: Revoked, prevDispute: false, target: Active, actor: "analyst-2", reason: "reinstated after review"},
+		{name: "revoked/disputed -> active", prevStatus: Revoked, prevDispute: true, target: Active, actor: "analyst-2", reason: "reinstated pending dispute"},
+
+		// Invalid no-op status transitions.
+		{name: "active/undisputed -> active", prevStatus: Active, prevDispute: false, target: Active, actor: "analyst-1", reason: "no-op", wantErr: true, wantIllegal: true},
+		{name: "active/disputed -> active", prevStatus: Active, prevDispute: true, target: Active, actor: "analyst-1", reason: "no-op", wantErr: true, wantIllegal: true},
+		{name: "revoked/undisputed -> revoked", prevStatus: Revoked, prevDispute: false, target: Revoked, actor: "analyst-1", reason: "duplicate revoke", wantErr: true, wantIllegal: true},
+		{name: "revoked/disputed -> revoked", prevStatus: Revoked, prevDispute: true, target: Revoked, actor: "analyst-1", reason: "duplicate revoke", wantErr: true, wantIllegal: true},
+		{name: "revoked -> revoked without reason", prevStatus: Revoked, prevDispute: false, target: Revoked, actor: "analyst-1", reason: "", wantErr: true, wantIllegal: true},
+
+		// Invalid target or source statuses (legacy/unknown v1 statuses).
+		{name: "active -> empty status", prevStatus: Active, target: Status(""), actor: "analyst-1", reason: "bad", wantErr: true, wantIllegal: true},
+		{name: "active -> expired", prevStatus: Active, target: Status("expired"), actor: "analyst-1", reason: "bad", wantErr: true, wantIllegal: true},
+		{name: "active -> proposed", prevStatus: Active, target: Status("proposed"), actor: "analyst-1", reason: "bad", wantErr: true, wantIllegal: true},
+		{name: "active -> disputed", prevStatus: Active, target: Status("disputed"), actor: "analyst-1", reason: "bad", wantErr: true, wantIllegal: true},
+		{name: "unknown prev -> active", prevStatus: Status("proposed"), target: Active, actor: "analyst-1", reason: "bad", wantErr: true, wantIllegal: true},
+		{name: "unknown prev -> revoked", prevStatus: Status("expired"), target: Revoked, actor: "analyst-1", reason: "bad", wantErr: true, wantIllegal: true},
+
+		// Missing/invalid actor, reason, or timestamp.
+		{name: "engine actor", prevStatus: Active, target: Revoked, actor: EngineActor, reason: "auto", wantErr: true},
+		{name: "empty actor", prevStatus: Active, target: Revoked, actor: "", reason: "overturned", wantErr: true},
+		{name: "whitespace actor", prevStatus: Active, target: Revoked, actor: "   ", reason: "overturned", wantErr: true},
+		{name: "empty reason", prevStatus: Active, target: Revoked, actor: "analyst-1", reason: "", wantErr: true, wantIllegal: true},
+		{name: "whitespace reason", prevStatus: Active, target: Revoked, actor: "analyst-1", reason: " \t\n ", wantErr: true, wantIllegal: true},
+		{name: "zero timestamp", prevStatus: Active, target: Revoked, actor: "analyst-1", reason: "overturned", zeroAsOf: true, wantErr: true, wantIllegal: true},
+	}
+
+	var history []Event
+	for _, tc := range statusCases {
+		t.Run("SetStatus/"+tc.name, func(t *testing.T) {
+			prev := baseVerdict(tc.prevStatus, tc.prevDispute)
+			if tc.zeroAsOf {
+				prev.AsOf = time.Time{}
+			}
+			next, ev, err := SetStatus(prev, tc.target, tc.actor, tc.reason)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got next=%+v ev=%+v", next, ev)
+				}
+				if tc.wantIllegal && !errors.Is(err, ErrIllegalTransition) {
+					t.Fatalf("err = %v; want ErrIllegalTransition", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if next.Status != tc.target || next.Disputed != tc.prevDispute || next.Level != prev.Level {
+				t.Fatalf("next = %+v; want status=%q disputed=%t level=%q", next, tc.target, tc.prevDispute, prev.Level)
+			}
+			if ev.From == nil || ev.From.Status != tc.prevStatus || ev.To.Status != tc.target {
+				t.Fatalf("event transition mismatch: %+v", ev)
+			}
+			if ev.Actor != tc.actor || ev.Reason != tc.reason || ev.To.AsOf.IsZero() || !ev.To.AsOf.Equal(prev.AsOf) {
+				t.Fatalf("event metadata mismatch: actor=%q reason=%q as_of=%v", ev.Actor, ev.Reason, ev.To.AsOf)
+			}
+
+			// Mutating caller slices must not corrupt the appended immutable event.
+			prev.EvidenceIDs[0] = 999
+			next.EvidenceIDs[0] = 888
+			if !slices.Equal(ev.From.EvidenceIDs, []int64{1, 2}) || !slices.Equal(ev.To.EvidenceIDs, []int64{1, 2}) {
+				t.Fatalf("event evidence_ids mutated: from=%v to=%v", ev.From.EvidenceIDs, ev.To.EvidenceIDs)
+			}
+			history = append(history, ev)
+		})
+	}
+
+	type disputeCase struct {
+		name        string
+		prevStatus  Status
+		prevDispute bool
+		target      bool
+		actor       string
+		reason      string
+		zeroAsOf    bool
+		wantErr     bool
+		wantIllegal bool
+	}
+
+	disputeCases := []disputeCase{
+		// Valid dispute flag transitions.
+		{name: "active/undisputed -> disputed", prevStatus: Active, prevDispute: false, target: true, actor: "analyst-1", reason: "ticket 101"},
+		{name: "active/disputed -> undisputed", prevStatus: Active, prevDispute: true, target: false, actor: "analyst-2", reason: "dispute rejected"},
+		{name: "revoked/disputed -> undisputed", prevStatus: Revoked, prevDispute: true, target: false, actor: "analyst-2", reason: "dispute closed after revoke"},
+
+		// Invalid dispute flag transitions.
+		{name: "revoked/undisputed -> disputed", prevStatus: Revoked, prevDispute: false, target: true, actor: "analyst-1", reason: "cannot dispute revoked", wantErr: true, wantIllegal: true},
+		{name: "active/undisputed -> undisputed", prevStatus: Active, prevDispute: false, target: false, actor: "analyst-1", reason: "no-op", wantErr: true, wantIllegal: true},
+		{name: "active/disputed -> disputed", prevStatus: Active, prevDispute: true, target: true, actor: "analyst-1", reason: "no-op", wantErr: true, wantIllegal: true},
+		{name: "revoked/undisputed -> undisputed", prevStatus: Revoked, prevDispute: false, target: false, actor: "analyst-1", reason: "no-op", wantErr: true, wantIllegal: true},
+		{name: "revoked/disputed -> disputed", prevStatus: Revoked, prevDispute: true, target: true, actor: "analyst-1", reason: "no-op", wantErr: true, wantIllegal: true},
+
+		// Invalid source status, actor, reason, or timestamp.
+		{name: "unknown prev status", prevStatus: Status("proposed"), prevDispute: false, target: true, actor: "analyst-1", reason: "ticket", wantErr: true, wantIllegal: true},
+		{name: "engine actor", prevStatus: Active, prevDispute: false, target: true, actor: EngineActor, reason: "auto", wantErr: true},
+		{name: "empty actor", prevStatus: Active, prevDispute: false, target: true, actor: "", reason: "ticket", wantErr: true},
+		{name: "whitespace actor", prevStatus: Active, prevDispute: false, target: true, actor: "  ", reason: "ticket", wantErr: true},
+		{name: "empty reason", prevStatus: Active, prevDispute: false, target: true, actor: "analyst-1", reason: "", wantErr: true, wantIllegal: true},
+		{name: "whitespace reason", prevStatus: Active, prevDispute: false, target: true, actor: "analyst-1", reason: "   ", wantErr: true, wantIllegal: true},
+		{name: "zero timestamp", prevStatus: Active, prevDispute: false, target: true, actor: "analyst-1", reason: "ticket", zeroAsOf: true, wantErr: true, wantIllegal: true},
+	}
+
+	for _, tc := range disputeCases {
+		t.Run("SetDisputed/"+tc.name, func(t *testing.T) {
+			prev := baseVerdict(tc.prevStatus, tc.prevDispute)
+			if tc.zeroAsOf {
+				prev.AsOf = time.Time{}
+			}
+			next, ev, err := SetDisputed(prev, tc.target, tc.actor, tc.reason)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got next=%+v ev=%+v", next, ev)
+				}
+				if tc.wantIllegal && !errors.Is(err, ErrIllegalTransition) {
+					t.Fatalf("err = %v; want ErrIllegalTransition", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if next.Disputed != tc.target || next.Status != tc.prevStatus || next.Level != prev.Level {
+				t.Fatalf("next = %+v; want status=%q disputed=%t level=%q", next, tc.prevStatus, tc.target, prev.Level)
+			}
+			if ev.From == nil || ev.From.Disputed != tc.prevDispute || ev.To.Disputed != tc.target {
+				t.Fatalf("event transition mismatch: %+v", ev)
+			}
+			if ev.Actor != tc.actor || ev.Reason != tc.reason || ev.To.AsOf.IsZero() || !ev.To.AsOf.Equal(prev.AsOf) {
+				t.Fatalf("event metadata mismatch: actor=%q reason=%q as_of=%v", ev.Actor, ev.Reason, ev.To.AsOf)
+			}
+
+			prev.EvidenceIDs[0] = 999
+			next.EvidenceIDs[0] = 888
+			if !slices.Equal(ev.From.EvidenceIDs, []int64{1, 2}) || !slices.Equal(ev.To.EvidenceIDs, []int64{1, 2}) {
+				t.Fatalf("event evidence_ids mutated: from=%v to=%v", ev.From.EvidenceIDs, ev.To.EvidenceIDs)
+			}
+			history = append(history, ev)
+		})
+	}
+
+	// Exactly the 4 valid status transitions + 3 valid dispute transitions recorded.
+	if len(history) != 7 {
+		t.Fatalf("recorded %d valid transition events; want 7", len(history))
 	}
 }

@@ -326,3 +326,110 @@ func TestRPCErrorHandlingMatrix(t *testing.T) {
 		}
 	})
 }
+
+// Stellar RPC keeps about seven days of ledgers. A request older than that must
+// come back as a typed halt that names both ledgers, not as a plain server error
+// that Run would retry until it gives up.
+func TestRPCLedgerOutOfRetention(t *testing.T) {
+	const outOfRange = `{"jsonrpc":"2.0","id":%d,"error":{"code":%d,"message":"start ledger must be between the oldest ledger: 120 and the latest ledger: 200 for this rpc instance."}}`
+	// server rejects every getLedgers; getHealth reports the window 120..200.
+	server := func(code int, health *atomic.Int32) func(http.ResponseWriter, request, map[string]any) {
+		return func(w http.ResponseWriter, req request, _ map[string]any) {
+			switch req.Method {
+			case "getLedgers":
+				fmt.Fprintf(w, outOfRange, req.ID, code)
+			case "getHealth":
+				health.Add(1)
+				reply(w, req.ID, `{"status":"healthy","latestLedger":200,"oldestLedger":120}`)
+			}
+		}
+	}
+
+	t.Run("older than oldest", func(t *testing.T) {
+		var health atomic.Int32
+		c := serve(t, Config{}, server(codeInvalidRequest, &health))
+		_, err := c.Ledgers(t.Context(), 100, 5)
+		var oor *OutOfRetentionError
+		if !errors.As(err, &oor) || oor.Requested != 100 || oor.Oldest != 120 {
+			t.Fatalf("err = %v, want OutOfRetentionError{100, 120}", err)
+		}
+		if !errors.Is(err, ErrLedgerOutOfRetention) || !errors.Is(err, ingest.ErrGap) || !ingest.IsHalt(err) {
+			t.Errorf("err = %v must match ErrLedgerOutOfRetention, ErrGap and halt", err)
+		}
+		if msg := err.Error(); !strings.Contains(msg, "100") || !strings.Contains(msg, "120") || !strings.Contains(msg, "backfill") {
+			t.Errorf("message %q must name both ledgers and the backfill", msg)
+		}
+		if ingest.HaltKind(err) != ingest.HaltGap {
+			t.Errorf("halt kind = %q, want %q", ingest.HaltKind(err), ingest.HaltGap)
+		}
+	})
+
+	// Only a request older than the oldest ledger is out of retention. At the
+	// boundary, and inside the window, the server's own error stays as it was.
+	for _, start := range []uint32{120, 121, 200} {
+		t.Run(fmt.Sprintf("ledger %d is inside the window", start), func(t *testing.T) {
+			var health atomic.Int32
+			c := serve(t, Config{}, server(codeInvalidRequest, &health))
+			_, err := c.Ledgers(t.Context(), start, 5)
+			var rpcErr *Error
+			if !errors.As(err, &rpcErr) || errors.Is(err, ErrLedgerOutOfRetention) || ingest.IsHalt(err) {
+				t.Fatalf("err = %v, want the plain server error", err)
+			}
+		})
+	}
+	t.Run("other error codes are not classified", func(t *testing.T) {
+		var health atomic.Int32
+		c := serve(t, Config{}, server(-32602, &health))
+		if _, err := c.Ledgers(t.Context(), 100, 5); errors.Is(err, ErrLedgerOutOfRetention) || health.Load() != 0 {
+			t.Fatalf("err = %v, getHealth calls = %d", err, health.Load())
+		}
+	})
+	t.Run("unavailable health keeps the original error", func(t *testing.T) {
+		c := serve(t, Config{}, func(w http.ResponseWriter, req request, _ map[string]any) {
+			if req.Method == "getLedgers" {
+				fmt.Fprintf(w, outOfRange, req.ID, codeInvalidRequest)
+				return
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+		})
+		_, err := c.Ledgers(t.Context(), 100, 5)
+		var rpcErr *Error
+		if !errors.As(err, &rpcErr) || errors.Is(err, ErrLedgerOutOfRetention) {
+			t.Fatalf("err = %v, want the original server error", err)
+		}
+	})
+
+	// The ledger rolls out of retention between the range check and the page
+	// request: getHealth first still shows it retained, getLedgers refuses it.
+	// Run must stop with the halt at once, not poll the same ledger forever.
+	t.Run("run halts instead of retrying", func(t *testing.T) {
+		var health atomic.Int32
+		c := serve(t, Config{}, func(w http.ResponseWriter, req request, _ map[string]any) {
+			switch req.Method {
+			case "getNetwork":
+				reply(w, req.ID, `{"passphrase":"`+ingest.TestnetPassphrase+`"}`)
+			case "getHealth":
+				oldest := 120
+				if health.Add(1) == 1 {
+					oldest = 50
+				}
+				reply(w, req.ID, fmt.Sprintf(`{"status":"healthy","latestLedger":200,"oldestLedger":%d}`, oldest))
+			case "getLedgers":
+				fmt.Fprintf(w, outOfRange, req.ID, codeInvalidRequest)
+			}
+		})
+		cp := ingest.NewMemoryCheckpoint()
+		in, err := ingest.New(ingest.Config{Network: "testnet", StartLedger: 100, PollInterval: time.Millisecond, MaxRetries: 3}, c, cp, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer in.Close()
+		err = in.Run(t.Context())
+		if !errors.Is(err, ErrLedgerOutOfRetention) || errors.Is(err, ingest.ErrRetriesExhausted) || ingest.HaltKind(err) != ingest.HaltGap {
+			t.Fatalf("Run = %v, want an immediate out-of-retention halt", err)
+		}
+		if _, ok, _ := cp.Last(t.Context(), "testnet"); ok {
+			t.Error("checkpoint advanced past a ledger that was never ingested")
+		}
+	})
+}
