@@ -111,12 +111,18 @@ type errorReport struct {
 
 // document is the stable `sorosentinel.toml/1` output.
 type document struct {
-	Schema     string           `json:"schema"`
-	AsOf       string           `json:"as_of"`
-	Network    string           `json:"network"`
-	Domain     string           `json:"domain"`
-	URL        string           `json:"url"`
-	Status     string           `json:"status"`
+	Schema  string `json:"schema"`
+	AsOf    string `json:"as_of"`
+	Network string `json:"network"`
+	Domain  string `json:"domain"`
+	URL     string `json:"url"`
+	Status  string `json:"status"`
+	// Findings and NotChecked are the CI-facing summary (#243): every
+	// finding check flattened in document order, and the coverage gaps,
+	// at the top level so CI can parse them without walking checks and
+	// currencies. They are derived in settle(), never set by hand.
+	Findings   []check          `json:"findings"`
+	NotChecked []gap            `json:"not_checked"`
 	Fetch      *fetchReport     `json:"fetch,omitempty"`
 	Checks     []check          `json:"checks"`
 	Currencies []currencyReport `json:"currencies"`
@@ -169,6 +175,26 @@ func (d *document) settle() {
 	}
 	d.Coverage.NotChecked = dedupeGaps(d.Coverage.NotChecked)
 	d.Coverage.Checks = performed(d)
+	// Derive the CI summary last, from the settled checks, in document
+	// order (top-level checks, then each currency's checks in file
+	// order) so repeated runs over the same input are byte-identical.
+	d.Findings = []check{}
+	for _, c := range d.Checks {
+		if c.Result == resultFinding {
+			d.Findings = append(d.Findings, c)
+		}
+	}
+	for _, cur := range d.Currencies {
+		for _, c := range cur.Checks {
+			if c.Result == resultFinding {
+				d.Findings = append(d.Findings, c)
+			}
+		}
+	}
+	d.NotChecked = d.Coverage.NotChecked
+	if d.NotChecked == nil {
+		d.NotChecked = []gap{}
+	}
 }
 
 // dedupeGaps keeps coverage reproducible: the same (id, reason) appears once,
@@ -246,6 +272,8 @@ func analyze(ctx context.Context, in input, g getter, c chain) document {
 		// the shape of `sorosentinel.toml/1` does not change with the input.
 		Checks:     []check{},
 		Currencies: []currencyReport{},
+		Findings:   []check{},
+		NotChecked: []gap{},
 	}
 	url, err := fetcher.StellarTOMLURL(in.Domain)
 	if err != nil {

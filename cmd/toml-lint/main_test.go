@@ -287,3 +287,63 @@ func writeRef(t *testing.T, lines ...string) string {
 	}
 	return p
 }
+
+// TestTomlLintJSONOutput pins the CI contract from #243: --json emits
+// deterministic JSON with top-level status, findings[] and not_checked[],
+// never the forbidden word, and a non-zero exit code when errors are found.
+func TestTomlLintJSONOutput(t *testing.T) {
+	g := okGetter()
+	g.res.Header.Set("Access-Control-Allow-Origin", "https://example.com")
+	args := []string{"-domain", "example.com", "--json", "-as-of", "2026-12-03T12:00:00Z",
+		"-reference", writeRef(t, "example.com")}
+
+	code, d, out := runCLI(t, args, stubDeps(g, nil))
+	if code == 0 {
+		t.Fatalf("exit = 0 with findings present, document = %s", out)
+	}
+	if d.Status != statusFindings {
+		t.Fatalf("status = %s, document = %s", d.Status, out)
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(out), &raw); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"status", "findings", "not_checked"} {
+		if _, ok := raw[key]; !ok {
+			t.Fatalf("top-level %q missing: %s", key, out)
+		}
+	}
+	if len(d.Findings) == 0 {
+		t.Fatalf("findings empty with a CORS finding present: %s", out)
+	}
+	for _, f := range d.Findings {
+		if f.Result != resultFinding {
+			t.Fatalf("findings contains a non-finding: %+v", f)
+		}
+	}
+	if d.NotChecked == nil {
+		t.Fatalf("not_checked is null, want an array: %s", out)
+	}
+	if strings.Contains(strings.ToLower(out), "safe") {
+		t.Fatalf("document contains the forbidden word:\n%s", out)
+	}
+
+	// Deterministic: the same input and as_of give byte-identical output.
+	_, _, again := runCLI(t, args, stubDeps(g, nil))
+	if again != out {
+		t.Fatalf("output not deterministic:\n%s\nvs\n%s", out, again)
+	}
+
+	// Clean run: findings is an empty array, never null, and exit is zero
+	// only when nothing was left unchecked.
+	c := &fakeChain{domains: map[string]string{issuer: "example.com"}}
+	code, d, out = runCLI(t, []string{"-domain", "example.com", "--json",
+		"-as-of", "2026-12-03T12:00:00Z", "-reference", writeRef(t, "example.com")},
+		stubDeps(okGetter(), c))
+	if code != exitNoIssues || d.Status != statusNoIssues {
+		t.Fatalf("clean run exit = %d, status = %s, document = %s", code, d.Status, out)
+	}
+	if !strings.Contains(out, `"findings":[]`) || !strings.Contains(out, `"not_checked":[]`) {
+		t.Fatalf("clean run findings/not_checked must be empty arrays: %s", out)
+	}
+}
