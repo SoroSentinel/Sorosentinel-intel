@@ -12,6 +12,7 @@ All notable changes to this repository. Versions follow [Semantic Versioning](ht
 - `cmd/toml-lint`: SEP-1 `stellar.toml` linter for asset issuers (fetcher reuse, TOML subset reader in `internal/tomldoc`, issuer `home_domain` cross-check via Stellar RPC). JSON-only output until a wording template exists.
 - Docs site: comparison with existing Stellar tools (StellarExpert, Assay, Stellar Agent Guard, contract scanners, transaction explainers).
 - Protocol 30 upgrade script, staged until `go-stellar-sdk` v0.8.0 clears the 14-day dependency rule on 2026-11-03 (#37).
+- `xdrtest` operation builders for Payment, PathPaymentStrictReceive/Send, CreateAccount, ChangeTrust, SetOptions, AccountMerge and InvokeHostFunction, plus `OperationBase64`, with `TestXDRTestBuildersRoundTrip` (valid base64, byte-exact round trip, field values kept, damaged encodings refused, accepted by `xdrcompat.ContractAndWasm`) (#197).
 - Code of conduct and changelog.
 - README and CONTRIBUTING: removed dead community links.
 
