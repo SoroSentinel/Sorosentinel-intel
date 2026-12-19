@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/signal"
+	root "github.com/SoroSentinel/Sorosentinel-intel/wording"
 )
 
 func testConfig() Config {
@@ -170,6 +171,84 @@ func TestNewValueRejectsControlCharacters(t *testing.T) {
 	for _, s := range []string{"example.com\n", "exa‏mple.com", "example.com\x00", "⁦example.com"} {
 		if _, err := NewValue(SlotDomain, s); err == nil {
 			t.Errorf("accepted %q", s)
+		}
+	}
+}
+
+// benchmarkApprovedRenderer returns a renderer whose copies of the embedded
+// templates are approved, so the benchmark exercises the full render path
+// (slot checks, filling and the blocklist scan) rather than failing closed.
+func benchmarkApprovedRenderer(b *testing.B) (*Renderer, Request) {
+	b.Helper()
+	base, err := LoadEmbedded()
+	if err != nil {
+		b.Fatal(err)
+	}
+	var bl Blocklist
+	if err := decodeFile(root.FS, "blocklist.yaml", &bl); err != nil {
+		b.Fatal(err)
+	}
+	tmpls := make([]Template, 0, len(base.templates))
+	for _, tmpl := range base.templates {
+		tmpl.Status = StatusApproved
+		tmpls = append(tmpls, tmpl)
+	}
+	attrs := make([]Attribution, 0, len(base.attributions))
+	for _, attr := range base.attributions {
+		attr.Status = StatusApproved
+		attrs = append(attrs, attr)
+	}
+	reg, err := NewRegistry(tmpls, attrs, bl)
+	if err != nil {
+		b.Fatal(err)
+	}
+	rnd, err := NewRenderer(reg, testConfig())
+	if err != nil {
+		b.Fatal(err)
+	}
+	asset, err := NewValue(SlotAssetKey, "USDC:GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB")
+	if err != nil {
+		b.Fatal(err)
+	}
+	issuer, err := NewValue(SlotAccount, "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF")
+	if err != nil {
+		b.Fatal(err)
+	}
+	req := Request{
+		TemplateID: "asset.lookalike.v1", Level: signal.Caution,
+		AsOf: time.Date(2026, 10, 26, 14, 2, 0, 0, time.UTC), Method: "D-ASSET-LOOKALIKE", RulesetVersion: "2026.10.1",
+		Slots: map[string]Value{"known_asset": asset, "known_issuer": issuer},
+	}
+	if _, err := rnd.Render(req); err != nil {
+		b.Fatalf("benchmark render failed: %v", err)
+	}
+	return rnd, req
+}
+
+func BenchmarkRenderTemplate(b *testing.B) {
+	rnd, req := benchmarkApprovedRenderer(b)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := rnd.Render(req); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkBlocklistLint(b *testing.B) {
+	reg, err := LoadEmbedded()
+	if err != nil {
+		b.Fatal(err)
+	}
+	if p := reg.Lint(); len(p) > 0 {
+		b.Fatalf("lint problems: %v", p)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if p := reg.Lint(); len(p) > 0 {
+			b.Fatalf("lint problems: %v", p)
 		}
 	}
 }
