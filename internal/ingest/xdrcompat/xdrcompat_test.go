@@ -3,6 +3,7 @@ package xdrcompat_test
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"reflect"
 	"testing"
@@ -511,4 +512,140 @@ func TestIssuerFlagExtraction(t *testing.T) {
 	if _, err := xdrcompat.AccountFlags(issuer, tlB64); !errors.Is(err, xdrcompat.ErrInvalidData) {
 		t.Fatalf("non-account entry err = %v, want ErrInvalidData", err)
 	}
+}
+
+// assetID is "CODE:ISSUER" for a credit asset.
+func assetID(a xdr.Asset) string { return a.GetCode() + ":" + a.GetIssuer() }
+
+// TestXDRTestBuildersRoundTrip pins the xdrtest operation builders (#197): every
+// operation type a detector test is likely to need comes out as valid base64
+// XDR, decodes, re-encodes to the same bytes, carries the values it was built
+// with, and is accepted by xdrcompat's one operation-level entry point.
+func TestXDRTestBuildersRoundTrip(t *testing.T) {
+	invokeArgs := []xdr.ScVal{xdrtest.AccountAddress(3), xdrtest.SmallI128(25), xdrtest.Symbol("transfer")}
+	cases := []struct {
+		name  string
+		typ   xdr.OperationType
+		op    xdr.Operation
+		check func(t *testing.T, got xdr.Operation)
+	}{
+		{"Payment", xdr.OperationTypePayment, xdrtest.Payment(2, 12_5000000), func(t *testing.T, got xdr.Operation) {
+			p := got.Body.MustPaymentOp()
+			if p.Destination.Address() != xdrtest.Address(2) || p.Amount != 12_5000000 || p.Asset.Type != xdr.AssetTypeAssetTypeNative {
+				t.Fatalf("payment fields lost: %+v", p)
+			}
+		}},
+		{"PathPaymentStrictReceive", xdr.OperationTypePathPaymentStrictReceive, xdrtest.PathPaymentStrictReceive(2, 90_0000000, 10_0000000, "USDC", 7), func(t *testing.T, got xdr.Operation) {
+			p := got.Body.MustPathPaymentStrictReceiveOp()
+			if p.Destination.Address() != xdrtest.Address(2) || p.SendMax != 90_0000000 || p.DestAmount != 10_0000000 || len(p.Path) != 1 || assetID(p.DestAsset) != "USDC:"+xdrtest.Address(7) {
+				t.Fatalf("path payment (strict receive) fields lost: %+v", p)
+			}
+		}},
+		{"PathPaymentStrictSend", xdr.OperationTypePathPaymentStrictSend, xdrtest.PathPaymentStrictSend(2, 10_0000000, 9_0000000, "USDC", 7), func(t *testing.T, got xdr.Operation) {
+			p := got.Body.MustPathPaymentStrictSendOp()
+			if p.Destination.Address() != xdrtest.Address(2) || p.SendAmount != 10_0000000 || p.DestMin != 9_0000000 || len(p.Path) != 1 || assetID(p.DestAsset) != "USDC:"+xdrtest.Address(7) {
+				t.Fatalf("path payment (strict send) fields lost: %+v", p)
+			}
+		}},
+		{"CreateAccount", xdr.OperationTypeCreateAccount, xdrtest.CreateAccount(5, 2_0000000), func(t *testing.T, got xdr.Operation) {
+			c := got.Body.MustCreateAccountOp()
+			if c.Destination.Address() != xdrtest.Address(5) || c.StartingBalance != 2_0000000 {
+				t.Fatalf("create account fields lost: %+v", c)
+			}
+		}},
+		{"ChangeTrust", xdr.OperationTypeChangeTrust, xdrtest.ChangeTrust("USDC", 7, 1000_0000000), func(t *testing.T, got xdr.Operation) {
+			c := got.Body.MustChangeTrustOp()
+			if c.Limit != 1000_0000000 || assetID(c.Line.ToAsset()) != "USDC:"+xdrtest.Address(7) {
+				t.Fatalf("change trust fields lost: %+v", c)
+			}
+		}},
+		{"ChangeTrust with a 12-byte code", xdr.OperationTypeChangeTrust, xdrtest.ChangeTrust("LONGERCODE12", 7, 5), func(t *testing.T, got xdr.Operation) {
+			c := got.Body.MustChangeTrustOp()
+			if c.Line.Type != xdr.AssetTypeAssetTypeCreditAlphanum12 || assetID(c.Line.ToAsset()) != "LONGERCODE12:"+xdrtest.Address(7) {
+				t.Fatalf("alphanum12 trustline lost: %+v", c)
+			}
+		}},
+		{"SetOptions", xdr.OperationTypeSetOptions, xdrtest.SetOptions("example.org"), func(t *testing.T, got xdr.Operation) {
+			s := got.Body.MustSetOptionsOp()
+			if s.HomeDomain == nil || string(*s.HomeDomain) != "example.org" || s.MasterWeight != nil || s.Signer != nil {
+				t.Fatalf("set options fields wrong: %+v", s)
+			}
+		}},
+		{"AccountMerge", xdr.OperationTypeAccountMerge, xdrtest.AccountMerge(9), func(t *testing.T, got xdr.Operation) {
+			d := got.Body.MustDestination()
+			if d.Address() != xdrtest.Address(9) {
+				t.Fatalf("account merge destination lost: %s", d.Address())
+			}
+		}},
+		{"InvokeHostFunction", xdr.OperationTypeInvokeHostFunction, xdrtest.InvokeHostFunction(4, "transfer", invokeArgs...), func(t *testing.T, got xdr.Operation) {
+			inv := got.Body.MustInvokeHostFunctionOp().HostFunction.MustInvokeContract()
+			if string(inv.FunctionName) != "transfer" || len(inv.Args) != len(invokeArgs) || inv.ContractAddress.ContractId == nil || *inv.ContractAddress.ContractId != xdr.ContractId(bytes.Repeat([]byte{4}, 32)) {
+				t.Fatalf("invoke host function fields lost: %+v", inv)
+			}
+		}},
+	}
+
+	success := xdr.TransactionResult{Result: xdr.TransactionResultResult{Code: xdr.TransactionResultCodeTxSuccess, Results: &[]xdr.OperationResult{}}}
+	seen := map[string]string{}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			encoded := xdrtest.OperationBase64(tc.op)
+			if _, err := base64.StdEncoding.DecodeString(encoded); err != nil {
+				t.Fatalf("not valid base64: %v", err)
+			}
+
+			var got xdr.Operation
+			if err := xdr.SafeUnmarshalBase64(encoded, &got); err != nil {
+				t.Fatalf("builder output does not decode: %v", err)
+			}
+			if got.Body.Type != tc.typ {
+				t.Fatalf("decoded type = %v, want %v", got.Body.Type, tc.typ)
+			}
+			again, err := xdr.MarshalBase64(got)
+			if err != nil || again != encoded {
+				t.Fatalf("round trip changed the encoding: err=%v\n got  %s\n want %s", err, again, encoded)
+			}
+			tc.check(t, got)
+
+			// Accepted by xdrcompat: it is neither rejected nor mistaken for a
+			// contract upload or deployment.
+			effect, ok, err := xdrcompat.ContractAndWasm(got, success, xdr.TransactionMeta{V: 4, V4: &xdr.TransactionMetaV4{}})
+			if err != nil || ok || effect != (xdrcompat.ContractEffect{}) {
+				t.Fatalf("xdrcompat.ContractAndWasm = (%+v, %v, %v), want no effect and no error", effect, ok, err)
+			}
+
+			// Hostile input: the check above is only meaningful if damaged
+			// encodings of the same operation are refused.
+			raw, _ := base64.StdEncoding.DecodeString(encoded)
+			var sink xdr.Operation
+			if err := xdr.SafeUnmarshalBase64(base64.StdEncoding.EncodeToString(raw[:len(raw)-1]), &sink); err == nil {
+				t.Fatal("a truncated encoding decoded")
+			}
+			if err := xdr.SafeUnmarshalBase64(base64.StdEncoding.EncodeToString(append(append([]byte{}, raw...), 0, 0, 0, 0)), &sink); err == nil {
+				t.Fatal("an encoding with trailing bytes decoded")
+			}
+
+			if other, dup := seen[encoded]; dup {
+				t.Fatalf("encodes identically to %q", other)
+			}
+			seen[encoded] = tc.name
+		})
+	}
+
+	t.Run("arguments change the encoding", func(t *testing.T) {
+		if xdrtest.OperationBase64(xdrtest.Payment(2, 1)) == xdrtest.OperationBase64(xdrtest.Payment(3, 1)) {
+			t.Fatal("destination ignored")
+		}
+		if xdrtest.OperationBase64(xdrtest.Payment(2, 1)) == xdrtest.OperationBase64(xdrtest.Payment(2, 2)) {
+			t.Fatal("amount ignored")
+		}
+	})
+
+	t.Run("a failed transaction's InvokeHostFunction has no effect", func(t *testing.T) {
+		failed := xdr.TransactionResult{Result: xdr.TransactionResultResult{Code: xdr.TransactionResultCodeTxFailed}}
+		_, ok, err := xdrcompat.ContractAndWasm(xdrtest.InvokeHostFunction(4, "f"), failed, xdr.TransactionMeta{V: 4, V4: &xdr.TransactionMetaV4{}})
+		if ok || err != nil {
+			t.Fatalf("ok=%v err=%v", ok, err)
+		}
+	})
 }
