@@ -479,7 +479,7 @@ func TestRoutingErrorsAreJSONWithSecurityHeaders(t *testing.T) {
 			t.Errorf("%s %s: %d", c.method, c.path, rec.Code)
 		}
 		for k, v := range map[string]string{
-			"Content-Type":           "application/json",
+			"Content-Type":           "application/json; charset=utf-8",
 			"X-Content-Type-Options": "nosniff",
 			"Cache-Control":          "no-store",
 			"X-Frame-Options":        "DENY",
@@ -649,7 +649,7 @@ func TestSnapshotLatestAndVersionAreServedVerbatim(t *testing.T) {
 			if !bytes.Equal(rec.Body.Bytes(), f.raw[c.want]) {
 				t.Errorf("%s: body is not the published file", c.path)
 			}
-			if rec.Header().Get("Cache-Control") != c.cache || rec.Header().Get("Content-Type") != "application/json" {
+			if rec.Header().Get("Cache-Control") != c.cache || rec.Header().Get("Content-Type") != "application/json; charset=utf-8" {
 				t.Errorf("%s: headers %v", c.path, rec.Header())
 			}
 		}
@@ -790,5 +790,121 @@ func TestRateLimiting(t *testing.T) {
 	h.ServeHTTP(recOther, reqOther)
 	if recOther.Code == http.StatusTooManyRequests {
 		t.Fatalf("different IP should not be rate limited")
+	}
+}
+
+func TestAPISecurityHeaders(t *testing.T) {
+	routes := []struct {
+		name, method, path string
+		body               []byte
+		cache              string
+	}{
+		{"entity", "GET", entityPath("account", gKey(1), "public"), nil, "no-store"},
+		{"batch", "POST", "/v1/entities:batchGet", batchBody(t, Entity{Network: "public", Type: "account", Key: gKey(1)}), "no-store"},
+		{"allowances", "GET", allowancesPath(gKey(1), ""), nil, "no-store"},
+		{"latest", "GET", "/v1/snapshots/latest?network=public", nil, "public, max-age=60"},
+		{"version", "GET", "/v1/snapshots/1?network=public", nil, "public, max-age=31536000, immutable"},
+	}
+	check := func(t *testing.T, rec *httptest.ResponseRecorder, status int, cache string) {
+		t.Helper()
+		if rec.Code != status {
+			t.Fatalf("status=%d body=%s; want %d", rec.Code, rec.Body, status)
+		}
+		for k, v := range map[string]string{"X-Content-Type-Options": "nosniff", "Content-Type": "application/json; charset=utf-8", "Cache-Control": cache} {
+			if got := rec.Header().Get(k); got != v {
+				t.Errorf("%s=%q; want %q", k, got, v)
+			}
+		}
+	}
+	for _, route := range routes {
+		for _, status := range []int{200, 400, 500, 429} {
+			t.Run(fmt.Sprintf("%s/%d", route.name, status), func(t *testing.T) {
+				f := writeSnapshots(t, entity.Public, 1)
+				h := newServer(t, f.st, f.dir, nil)
+				target, body := route.path, route.body
+				cache := route.cache
+				switch status {
+				case 400:
+					cache = "no-store"
+					if route.method == "POST" {
+						body = []byte(`{`)
+					} else if strings.Contains(target, "?") {
+						target += "&network=futurenet"
+					} else {
+						target += "?network=futurenet"
+					}
+				case 500:
+					f.st.err = errors.New("store unavailable")
+					cache = "no-store"
+				case 429:
+					cache = "no-store"
+					for range DefaultBurstLimit {
+						do(t, h, "GET", "/missing", "", nil)
+					}
+				}
+				check(t, do(t, h, route.method, target, "application/json", body), status, cache)
+			})
+		}
+	}
+	t.Run("not found", func(t *testing.T) {
+		check(t, do(t, newServer(t, &fakeStore{}, "", nil), "GET", "/missing", "", nil), 404, "no-store")
+	})
+	t.Run("panic", func(t *testing.T) {
+		check(t, do(t, newServer(t, panicStore{&fakeStore{}}, "", nil), "GET", entityPath("account", gKey(1), "public"), "", nil), 500, "no-store")
+	})
+}
+
+func TestSnapshotETagAndNotModified(t *testing.T) {
+	f := writeSnapshots(t, entity.Public, 1, 2)
+	h := newServer(t, f.st, f.dir, nil)
+	path := "/v1/snapshots/latest?network=public"
+	get := func(tags ...string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("GET", path, nil)
+		for _, tag := range tags {
+			req.Header.Add("If-None-Match", tag)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	first := get()
+	tag := first.Header().Get("ETag")
+	if first.Code != 200 || len(tag) < 3 || !strings.HasPrefix(tag, `"`) || !strings.HasSuffix(tag, `"`) {
+		t.Fatalf("initial response: %d ETag=%q", first.Code, tag)
+	}
+	if !bytes.Equal(first.Body.Bytes(), f.raw[2]) {
+		t.Fatal("snapshot bytes changed")
+	}
+	if got := get().Header().Get("ETag"); got != tag {
+		t.Fatalf("unstable ETag %q != %q", got, tag)
+	}
+	for name, tags := range map[string][]string{"exact": {tag}, "weak": {"W/" + tag}, "list": {`"other", ` + tag}, "multiple lines": {`"other"`, tag}, "wildcard": {"*"}} {
+		t.Run(name, func(t *testing.T) {
+			rec := get(tags...)
+			if rec.Code != 304 || rec.Body.Len() != 0 || rec.Header().Get("ETag") != tag || rec.Header().Get("Cache-Control") != "public, max-age=60" {
+				t.Fatalf("conditional response: %d %v %s", rec.Code, rec.Header(), rec.Body)
+			}
+		})
+	}
+	for _, value := range []string{`"other"`, strings.Trim(tag, `"`)} {
+		if rec := get(value); rec.Code != 200 || !bytes.Equal(rec.Body.Bytes(), f.raw[2]) {
+			t.Fatalf("non-match %q: %d", value, rec.Code)
+		}
+	}
+	f.st.snapshots["public|0"] = f.st.snapshots["public|1"]
+	if rec := get(tag); rec.Code != 200 || rec.Header().Get("ETag") == tag || !bytes.Equal(rec.Body.Bytes(), f.raw[1]) {
+		t.Fatalf("new version did not invalidate ETag: %d %v", rec.Code, rec.Header())
+	}
+	for name, remove := range map[string]func(){"missing row": func() { delete(f.st.snapshots, "public|0") }, "missing file": func() {
+		f.st.snapshots["public|0"] = f.st.snapshots["public|1"]
+		f.st.snapshots["public|0"] = store.SnapshotRecord{Network: entity.Public, Version: 99, ObjectKey: pipeline.VersionedName(entity.Public, 99)}
+	}} {
+		t.Run(name, func(t *testing.T) {
+			remove()
+			rec := get("*")
+			if (rec.Code != 404 && rec.Code != 503) || rec.Header().Get("ETag") != "" || errorCode(t, rec) == "" {
+				t.Fatalf("missing snapshot: %d %s", rec.Code, rec.Body)
+			}
+		})
 	}
 }
