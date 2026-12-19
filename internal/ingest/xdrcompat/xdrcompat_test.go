@@ -143,6 +143,138 @@ func TestDecodeSkipsNonAllowanceApprovals(t *testing.T) {
 	}
 }
 
+// txResultWith is a transaction result carrying code, shaped the way the wire
+// format requires for that code: operation results for txSUCCESS and txFAILED,
+// an inner result for the fee-bump codes, nothing for the rest.
+func txResultWith(code xdr.TransactionResultCode) xdr.TransactionResult {
+	r := xdr.TransactionResultResult{Code: code}
+	switch code {
+	case xdr.TransactionResultCodeTxSuccess, xdr.TransactionResultCodeTxFailed:
+		r.Results = &[]xdr.OperationResult{}
+	case xdr.TransactionResultCodeTxFeeBumpInnerSuccess, xdr.TransactionResultCodeTxFeeBumpInnerFailed:
+		inner := xdr.TransactionResultCodeTxSuccess
+		if code == xdr.TransactionResultCodeTxFeeBumpInnerFailed {
+			inner = xdr.TransactionResultCodeTxFailed
+		}
+		r.InnerResultPair = &xdr.InnerTransactionResultPair{Result: xdr.InnerTransactionResult{
+			Result: xdr.InnerTransactionResultResult{Code: inner, Results: &[]xdr.OperationResult{}},
+		}}
+	}
+	return xdr.TransactionResult{Result: r}
+}
+
+// TestFailedTxIgnoredByProjection pins that a transaction which did not succeed
+// projects nothing (#198). It rolled its operations back, so a home-domain
+// change, a trustline, a contract upload or an approve event in its metadata
+// describes state the ledger does not hold. A hostile or buggy source can still
+// put those in the metadata, and an allowance or a home domain taken from a
+// failed transaction would be a false statement about an account.
+func TestFailedTxIgnoredByProjection(t *testing.T) {
+	setOptions := xdr.LedgerEntryChanges{xdrtest.State(xdrtest.Account(3, "old.example")), xdrtest.Updated(xdrtest.Account(3, "evil.example"))}
+	trustline := xdr.LedgerEntryChanges{xdrtest.Created(xdrtest.Trustline(1, "USDC", 3))}
+	approve := xdrtest.Approve{Token: 4, Owner: xdrtest.AccountAddress(2), Spender: xdrtest.AccountAddress(3),
+		Amount: xdrtest.SmallI128(25), Expiration: xdrtest.U32(900)}.Event()
+
+	// build marshals l with transaction i carrying codes[i], as meta v2 or v3.
+	build := func(t *testing.T, l xdrtest.Ledger, v3 bool, codes ...xdr.TransactionResultCode) []byte {
+		t.Helper()
+		meta := l.Meta()
+		if v3 {
+			meta = l.MetaV3()
+		}
+		for i, c := range codes {
+			meta.V2.TxProcessing[i].Result.Result = txResultWith(c)
+		}
+		raw, err := meta.MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	one := xdrtest.Ledger{Seq: 100, Prev: xdrtest.Hash(99),
+		Ops:    []xdr.LedgerEntryChanges{append(append(xdr.LedgerEntryChanges{}, setOptions...), trustline...)},
+		Events: [][]xdr.ContractEvent{{approve}}}
+
+	t.Run("successful transactions continue to project", func(t *testing.T) {
+		for _, code := range []xdr.TransactionResultCode{xdr.TransactionResultCodeTxSuccess, xdr.TransactionResultCodeTxFeeBumpInnerSuccess} {
+			got, err := xdrcompat.Decode(build(t, one, false, code))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := []xdrcompat.HomeDomain{{Account: xdrtest.Address(3), Domain: "evil.example"}}; !reflect.DeepEqual(got.Facts.HomeDomains, want) {
+				t.Errorf("%v: home domains = %+v", code, got.Facts.HomeDomains)
+			}
+			if len(got.Facts.Approvals) != 1 || len(got.Facts.Assets) != 1 {
+				t.Errorf("%v: approvals=%+v assets=%+v, want one of each", code, got.Facts.Approvals, got.Facts.Assets)
+			}
+			// Meta v3 carries events only: the allowance projects.
+			got, err = xdrcompat.Decode(build(t, one, true, code))
+			if err != nil || len(got.Facts.Approvals) != 1 {
+				t.Errorf("%v v3: approvals=%+v err=%v, want one", code, got.Facts.Approvals, err)
+			}
+		}
+	})
+
+	t.Run("a transaction that did not succeed projects nothing", func(t *testing.T) {
+		for _, code := range []xdr.TransactionResultCode{
+			xdr.TransactionResultCodeTxFailed,
+			xdr.TransactionResultCodeTxFeeBumpInnerFailed,
+			xdr.TransactionResultCodeTxBadSeq,
+			xdr.TransactionResultCodeTxTooLate,
+			xdr.TransactionResultCodeTxInsufficientFee,
+			xdr.TransactionResultCodeTxInternalError,
+			xdr.TransactionResultCodeTxSorobanInvalid,
+		} {
+			for _, v3 := range []bool{false, true} {
+				got, err := xdrcompat.Decode(build(t, one, v3, code))
+				if err != nil {
+					t.Fatalf("%v v3=%v: a failed transaction is not a decode error: %v", code, v3, err)
+				}
+				if !v3 && len(got.Facts.HomeDomains) != 0 {
+					t.Errorf("%v v3=%v: failed SetOptions projected a home domain: %+v", code, v3, got.Facts.HomeDomains)
+				}
+				if len(got.Facts.Approvals) != 0 {
+					t.Errorf("%v v3=%v: failed InvokeHostFunction projected an allowance: %+v", code, v3, got.Facts.Approvals)
+				}
+				if len(got.Facts.Assets) != 0 {
+					t.Errorf("%v v3=%v: failed transaction recorded an asset: %+v", code, v3, got.Facts.Assets)
+				}
+			}
+		}
+	})
+
+	t.Run("only the failed transaction in a ledger is dropped", func(t *testing.T) {
+		good := xdrtest.Approve{Token: 6, Owner: xdrtest.AccountAddress(7), Spender: xdrtest.AccountAddress(8),
+			Amount: xdrtest.SmallI128(1), Expiration: xdrtest.U32(2)}.Event()
+		l := xdrtest.Ledger{Seq: 100, Prev: xdrtest.Hash(99),
+			Ops:    []xdr.LedgerEntryChanges{setOptions, {xdrtest.Created(xdrtest.Account(5, "good.example"))}},
+			Events: [][]xdr.ContractEvent{{approve}, {good}}}
+		got, err := xdrcompat.Decode(build(t, l, false, xdr.TransactionResultCodeTxFailed, xdr.TransactionResultCodeTxSuccess))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := []xdrcompat.HomeDomain{{Account: xdrtest.Address(5), Domain: "good.example"}}; !reflect.DeepEqual(got.Facts.HomeDomains, want) {
+			t.Errorf("home domains = %+v, want only the successful transaction's", got.Facts.HomeDomains)
+		}
+		if len(got.Facts.Approvals) != 1 || got.Facts.Approvals[0].Token != xdrtest.Contract(6) {
+			t.Errorf("approvals = %+v, want only the successful transaction's", got.Facts.Approvals)
+		}
+	})
+
+	t.Run("a failed transaction's contract upload is not exported", func(t *testing.T) {
+		l := xdrtest.Ledger{Seq: 100, Prev: xdrtest.Hash(99),
+			Ops: []xdr.LedgerEntryChanges{{xdrtest.Created(xdrtest.ContractModule([]byte("\x00asm\x01\x00\x00\x00")))}}}
+		mods, err := xdrcompat.Modules(build(t, l, false, xdr.TransactionResultCodeTxFailed))
+		if err != nil || len(mods) != 0 {
+			t.Fatalf("failed: modules=%d err=%v, want none", len(mods), err)
+		}
+		mods, err = xdrcompat.Modules(build(t, l, false, xdr.TransactionResultCodeTxSuccess))
+		if err != nil || len(mods) != 1 {
+			t.Fatalf("successful: modules=%d err=%v, want one", len(mods), err)
+		}
+	})
+}
+
 func TestDecodeHalts(t *testing.T) {
 	good := xdrtest.Ledger{Seq: 7, Prev: xdrtest.Hash(6)}.Bytes()
 

@@ -14,6 +14,7 @@ All notable changes to this repository. Versions follow [Semantic Versioning](ht
 - Protocol 30 upgrade script, staged until `go-stellar-sdk` v0.8.0 clears the 14-day dependency rule on 2026-11-03 (#37).
 - Code of conduct and changelog.
 - README and CONTRIBUTING: removed dead community links.
+- Fixed: ingestion projected facts from transactions that did not succeed. The apply metadata of a failed transaction (home-domain change, trustline, contract write, `approve` event) is no longer read; fee processing still is. `TestFailedTxIgnoredByProjection` pins it for `Decode` and `Modules` (#198).
 
 ## [0.1.0] - 2026-11-01
 
