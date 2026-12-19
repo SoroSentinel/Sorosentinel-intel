@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"regexp"
 	"strings"
@@ -376,4 +377,73 @@ func hasType(doc any, typ string) bool {
 		return doc == nil
 	}
 	return false
+}
+
+// Analyst notes are internal (invariant 9, ARCHITECTURE §Internal/public
+// separation): a note stored with a curated decision, inside an evidence
+// payload, or as the deciding analyst's id never reaches a PublicStatement or
+// any other part of the response, and every statement served still validates
+// against PublicStatement.json (#215).
+func TestPublicStatementExcludesAnalystNotes(t *testing.T) {
+	const note = "ANALYST-NOTE-7f3a: issuer contacted, escalate internally"
+	const analyst = "analyst-notes-owner-42"
+	v := loadSchemas(t)
+
+	res := lookalikeResult(t)
+	res.Verdict.DecidedBy = analyst
+	for i := range res.Evidence {
+		var p map[string]any
+		if err := json.Unmarshal(res.Evidence[i].Payload, &p); err != nil {
+			t.Fatal(err)
+		}
+		p["analyst_note"] = note
+		p["notes"] = []any{note}
+		p["facts"] = append(p["facts"].([]any), map[string]any{"name": "analyst_note", "value": note})
+		raw, err := json.Marshal(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Evidence[i].Payload = raw
+	}
+	curated, err := json.Marshal(map[string]any{
+		"analyst_note": note, "confirmed_by": analyst,
+		"facts": []any{map[string]any{"name": "analyst_note", "value": note}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Evidence = append([]store.LookupEvidence{{ID: 13, Detector: "D-CURATED", ObservedAt: testAsOf, Payload: curated}}, res.Evidence...)
+
+	st := &fakeStore{results: map[string]store.LookupResult{"testnet|asset|" + lookAsset: res}}
+	for name, rnd := range map[string]*wording.Renderer{"fail closed": nil, "approved": approvedRenderer(t)} {
+		h := newServer(t, st, "", rnd)
+		single := do(t, h, "GET", entityPath("asset", lookAsset, "testnet"), "", nil)
+		batch := do(t, h, "POST", "/v1/entities:batchGet", "application/json", batchBody(t, Entity{"testnet", "asset", lookAsset}))
+		for route, rec := range map[string]*httptest.ResponseRecorder{"single": single, "batch": batch} {
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s %s: status %d", name, route, rec.Code)
+			}
+			body := rec.Body.String()
+			for _, leak := range []string{note, "ANALYST-NOTE", analyst, "analyst_note", "notes", "confirmed_by", "D-CURATED"} {
+				if strings.Contains(body, leak) {
+					t.Errorf("%s %s: response contains %q: %s", name, route, leak, body)
+				}
+			}
+		}
+
+		got := decode[EntitySignal](t, single)
+		if name == "approved" && len(got.Statements) == 0 {
+			t.Fatalf("%s: no statements rendered, so the check below would be vacuous", name)
+		}
+		for i, s := range got.Statements {
+			raw, err := json.Marshal(s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			v.check(t, fmt.Sprintf("%s statement %d", name, i), "PublicStatement", raw)
+			if _, ok := s.Facts["analyst_note"]; ok {
+				t.Errorf("%s statement %d: analyst_note in facts", name, i)
+			}
+		}
+	}
 }
