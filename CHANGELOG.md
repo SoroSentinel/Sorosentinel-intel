@@ -10,6 +10,7 @@ All notable changes to this repository. Versions follow [Semantic Versioning](ht
 - Runbook for publishing the signed snapshot: key generation, rotation with a two-pin overlap, key revocation, and the client states when publishing stops (`docs/runbooks/snapshot-publishing.md`; BUILD_PLAN_SOLID S1 step 1, deployment decisions G1–G3 still open).
 - SEP-41 allowance projection and `GET /v1/allowances/{account}`: approve events from every ingested ledger, exact i128 amounts, coverage window, and revocations kept but never listed (BUILD_PLAN #9; new schema `sorosentinel.allowances/1`, additive endpoint).
 - `cmd/toml-lint`: SEP-1 `stellar.toml` linter for asset issuers (fetcher reuse, TOML subset reader in `internal/tomldoc`, issuer `home_domain` cross-check via Stellar RPC). JSON-only output until a wording template exists.
+- `cmd/intel-ingest -batch-size` (1-200, default 10): the number of ledgers fetched per `getLedgers` call, so a backfill can be throttled. It is the same setting as `-page-size`, which still works; giving both different values, or any value outside 1-200, exits 2 before a source is built. `TestIngestBatchSizeValidationAndChunking` pins the validation and the chunking of a ledger range (#199).
 - Docs site: comparison with existing Stellar tools (StellarExpert, Assay, Stellar Agent Guard, contract scanners, transaction explainers).
 - Protocol 30 upgrade script, staged until `go-stellar-sdk` v0.8.0 clears the 14-day dependency rule on 2026-11-03 (#37).
 - Code of conduct and changelog.
