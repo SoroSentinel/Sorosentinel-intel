@@ -305,6 +305,7 @@ func write(w io.Writer, d document, compact bool) error {
 // details are never sentences (AGENTS.md §5) and never echo untrusted input.
 func writeError(w io.Writer, exit int, code string) int {
 	d := document{Schema: schemaID, Status: statusUnanalyzable, Checks: []check{}, Currencies: []currencyReport{},
+		Findings: []check{}, NotChecked: []gap{},
 		Error: &errorReport{Code: code}}
 	if err := write(w, d, true); err != nil {
 		return exitUsage
