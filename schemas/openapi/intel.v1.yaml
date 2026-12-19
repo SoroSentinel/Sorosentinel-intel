@@ -5,7 +5,7 @@ info:
   description: >
     Phase 0 skeleton. Endpoints from ARCHITECTURE.md §4.5 that are in v1 scope.
     Reports, disputes, webhooks and scan callbacks are out of v1 scope.
-# TODO: servers, API-key security scheme, rate-limit headers, error schema.
+# TODO: servers, API-key security scheme, rate-limit headers.
 paths:
   /v1/entities/{type}/{id}:
     get:
@@ -29,6 +29,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '../jsonschema/EntitySignal.json' }
+        default: { $ref: '#/components/responses/Error' }
   /v1/entities:batchGet:
     post:
       operationId: batchGetEntities
@@ -57,6 +58,7 @@ paths:
                   results:
                     type: array
                     items: { $ref: '../jsonschema/EntitySignal.json' }
+        default: { $ref: '#/components/responses/Error' }
   /v1/allowances/{account}:
     get:
       operationId: getAllowances
@@ -85,6 +87,7 @@ paths:
               schema: { $ref: '../jsonschema/Allowances.json' }
         '400':
           description: Unknown network or malformed account.
+        default: { $ref: '#/components/responses/Error' }
   /v1/snapshots/latest:
     get:
       operationId: getLatestSnapshot
@@ -99,6 +102,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '../jsonschema/Snapshot.json' }
+        default: { $ref: '#/components/responses/Error' }
   /v1/snapshots/{version}:
     get:
       operationId: getSnapshot
@@ -117,3 +121,65 @@ paths:
           content:
             application/json:
               schema: { $ref: '../jsonschema/Snapshot.json' }
+        default: { $ref: '#/components/responses/Error' }
+components:
+  responses:
+    Error:
+      description: >
+        Any error. The body is the standard envelope, and the status code goes
+        with the error code (400 invalid input, 404 not_found, 405
+        method_not_allowed with an Allow header, 413 body_too_large, 415
+        unsupported_media_type, 429 rate_limited with Retry-After, 500
+        internal, 503 unavailable). A failed lookup is always an error, never
+        a no_signals result.
+      headers:
+        X-Request-Id:
+          description: The request's ID; the same value as error.request_id.
+          schema: { type: string, pattern: '^[0-9a-f]{16}$' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+  schemas:
+    Error:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: object
+          additionalProperties: false
+          required: [code, message, request_id]
+          properties:
+            code: { $ref: '#/components/schemas/ErrorCode' }
+            message:
+              type: string
+              description: >
+                Fixed per code. Describes the request, never an entity, and
+                never repeats request input. Branch on code, not on message.
+            request_id:
+              type: string
+              pattern: '^[0-9a-f]{16}$'
+              description: Matches the X-Request-Id header and the server's log line.
+    ErrorCode:
+      description: >
+        Every code the API returns. unknown_network, unknown_type, invalid_key,
+        muxed_not_normalized and non_ascii are the canonical-key errors shared
+        with Scan and Guard (schemas/vectors/canonical_keys.json).
+      type: string
+      enum:
+        - not_found
+        - method_not_allowed
+        - invalid_query
+        - invalid_version
+        - invalid_body
+        - body_too_large
+        - unsupported_media_type
+        - too_many_entities
+        - rate_limited
+        - internal
+        - unavailable
+        - unknown_network
+        - unknown_type
+        - invalid_key
+        - muxed_not_normalized
+        - non_ascii
