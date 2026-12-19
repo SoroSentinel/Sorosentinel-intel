@@ -1,6 +1,7 @@
 package snapshot
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
@@ -113,6 +114,110 @@ func TestVerifyRejectsTampering(t *testing.T) {
 	}
 	if err := Verify(v.Snapshot, pub[:10]); err == nil {
 		t.Fatal("verified with a truncated key")
+	}
+}
+
+func TestHeaderTamperMutationsFailVerification(t *testing.T) {
+	v, _ := loadVector(t)
+	pub, _ := hex.DecodeString(v.PublicKeyHex)
+	orig, err := Payload(v.Snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mutations := map[string]func(*Snapshot){
+		"format_version":  func(s *Snapshot) { s.FormatVersion = 2 },
+		"network":         func(s *Snapshot) { s.Network = "testnet" },
+		"version":         func(s *Snapshot) { s.Version = 2 },
+		"generated_at":    func(s *Snapshot) { s.GeneratedAt = "2026-10-28T00:00:00Z" },
+		"ruleset_version": func(s *Snapshot) { s.RulesetVersion = "2026.10.2" },
+		"key_id":          func(s *Snapshot) { s.KeyID = "test-key-2" },
+	}
+	for field, mutate := range mutations {
+		t.Run(field, func(t *testing.T) {
+			s := v.Snapshot
+			s.Entries = slices.Clone(v.Snapshot.Entries)
+			mutate(&s)
+			if err := Verify(s, pub); err == nil {
+				t.Fatalf("tampered header field %s verified", field)
+			}
+			if p, err := Payload(s); err == nil && bytes.Equal(p, orig) {
+				t.Fatalf("tampering %s did not change the signed payload", field)
+			}
+		})
+	}
+}
+
+func TestSnapshotHashOrderingAndEmptySnapshot(t *testing.T) {
+	v, key := loadVector(t)
+	signer, err := NewEd25519Signer(v.Snapshot.KeyID, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := Input{
+		Network:        entity.Public,
+		Version:        1,
+		GeneratedAt:    time.Date(2026, 10, 27, 0, 0, 0, 0, time.UTC),
+		RulesetVersion: "2026.10.1",
+		Entities: []Entity{
+			{entity.Domain, "zeta.example"},
+			{entity.Domain, "alpha.example"},
+			{entity.Domain, "zeta.example"},
+			{entity.Domain, "mid.example"},
+		},
+	}
+	snap, err := Build(in, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Entries) != 3 {
+		t.Fatalf("expected 3 deduplicated entries, got %d: %v", len(snap.Entries), snap.Entries)
+	}
+	if !slices.IsSorted(snap.Entries) {
+		t.Fatalf("entries are not sorted: %v", snap.Entries)
+	}
+	for i, e := range snap.Entries {
+		if !entryRe.MatchString(e) || len(e) != 32 {
+			t.Fatalf("entry %q is not a 128-bit lowercase hex hash", e)
+		}
+		if i > 0 && e <= snap.Entries[i-1] {
+			t.Fatalf("entry %q is not strictly after %q", e, snap.Entries[i-1])
+		}
+	}
+	if err := Verify(snap, signer.PublicKey()); err != nil {
+		t.Fatalf("sorted snapshot failed verification: %v", err)
+	}
+
+	unsorted := snap
+	unsorted.Entries = slices.Clone(snap.Entries)
+	unsorted.Entries[0], unsorted.Entries[1] = unsorted.Entries[1], unsorted.Entries[0]
+	if _, err := Payload(unsorted); err == nil {
+		t.Fatal("payload accepted unsorted entries")
+	}
+	if err := Verify(unsorted, signer.PublicKey()); err == nil {
+		t.Fatal("verifier accepted unsorted entries")
+	}
+	double := snap
+	double.Entries = slices.Clone(snap.Entries)
+	double.Entries[1] = double.Entries[0]
+	if _, err := Payload(double); err == nil {
+		t.Fatal("payload accepted duplicate entries")
+	}
+	if err := Verify(double, signer.PublicKey()); err == nil {
+		t.Fatal("verifier accepted duplicate entries")
+	}
+
+	empty, err := Build(Input{Network: entity.Public, Version: 1, GeneratedAt: in.GeneratedAt, RulesetVersion: in.RulesetVersion}, signer)
+	if err != nil {
+		t.Fatalf("empty snapshot rejected: %v", err)
+	}
+	if len(empty.Entries) != 0 {
+		t.Fatalf("empty snapshot has entries: %v", empty.Entries)
+	}
+	if _, err := Payload(empty); err != nil {
+		t.Fatalf("empty snapshot has no valid payload: %v", err)
+	}
+	if err := Verify(empty, signer.PublicKey()); err != nil {
+		t.Fatalf("empty snapshot failed verification: %v", err)
 	}
 }
 
