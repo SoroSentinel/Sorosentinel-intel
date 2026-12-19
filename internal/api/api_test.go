@@ -792,3 +792,44 @@ func TestRateLimiting(t *testing.T) {
 		t.Fatalf("different IP should not be rate limited")
 	}
 }
+
+// Every route answers a method it does not serve with 405, an Allow header
+// naming the one method it does serve, and the JSON error body; the store is
+// never consulted (#214).
+func TestAPIMethodNotAllowed(t *testing.T) {
+	routes := []struct {
+		path, allow string
+	}{
+		{entityPath("account", gKey(5), "public"), http.MethodGet},
+		{"/v1/allowances/" + gKey(5) + "?network=public", http.MethodGet},
+		{"/v1/snapshots/latest?network=public", http.MethodGet},
+		{"/v1/entities:batchGet", http.MethodPost},
+	}
+	wrong := []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete}
+	for _, r := range routes {
+		st := &fakeStore{}
+		h := newServer(t, st, "", nil)
+		for _, method := range wrong {
+			if method == r.allow {
+				continue
+			}
+			rec := do(t, h, method, r.path, "application/json", []byte(`{}`))
+			if rec.Code != http.StatusMethodNotAllowed {
+				t.Errorf("%s %s: status %d, want 405", method, r.path, rec.Code)
+				continue
+			}
+			if got := rec.Header().Get("Allow"); got != r.allow {
+				t.Errorf("%s %s: Allow = %q, want %q", method, r.path, got, r.allow)
+			}
+			if got := rec.Header().Get("Content-Type"); got != "application/json" {
+				t.Errorf("%s %s: Content-Type = %q", method, r.path, got)
+			}
+			if code := errorCode(t, rec); code != codeMethodNotAllowed {
+				t.Errorf("%s %s: error = %q, want %q", method, r.path, code, codeMethodNotAllowed)
+			}
+		}
+		if len(st.asked) != 0 {
+			t.Errorf("%s: store consulted on a rejected method: %v", r.path, st.asked)
+		}
+	}
+}
