@@ -146,3 +146,85 @@ func TestBuildRejectsBadInput(t *testing.T) {
 		t.Fatalf("empty snapshot: %+v, %v", empty, err)
 	}
 }
+
+// TestWorkerZeroEntrySnapshot covers a fresh deployment with nothing flagged
+// (intel #232): the worker still has to publish a signed snapshot every tick
+// so Guard clients see fresh data rather than a stale one.
+func TestWorkerZeroEntrySnapshot(t *testing.T) {
+	_, key := loadVector(t)
+	signer, err := NewEd25519Signer("test-key-1", key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := key.Public().(ed25519.PublicKey)
+	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+
+	// A store with no rows can hand back either a nil slice or an empty one;
+	// both must give the same signed result.
+	inputs := [][]Entity{nil, {}, nil}
+	var prev Snapshot
+	for i, entities := range inputs {
+		version := uint64(i + 1)
+		s, err := Build(Input{
+			Network:        entity.Testnet,
+			Version:        version,
+			GeneratedAt:    start.Add(time.Duration(i) * time.Minute),
+			RulesetVersion: "2026.12.1",
+			Entities:       entities,
+		}, signer)
+		if err != nil {
+			t.Fatalf("version %d: build failed: %v", version, err)
+		}
+		if s.Entries == nil || len(s.Entries) != 0 {
+			t.Fatalf("version %d: entries = %#v, want an empty non-nil list", version, s.Entries)
+		}
+		if err := Verify(s, pub); err != nil {
+			t.Fatalf("version %d: does not verify: %v", version, err)
+		}
+
+		// The signed payload is the header alone, ending in "entries:0".
+		p, err := Payload(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasSuffix(string(p), "\nentries:0\n") {
+			t.Fatalf("version %d: payload does not end with the zero entry count: %q", version, p)
+		}
+
+		// Snapshot.json requires entries to be an array, so it must not be
+		// written as null. Decode it the way snapshot-verify and Guard read it.
+		raw, err := json.Marshal(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(raw), `"entries":[]`) {
+			t.Fatalf("version %d: entries not written as an empty array: %s", version, raw)
+		}
+		var back Snapshot
+		d := json.NewDecoder(strings.NewReader(string(raw)))
+		d.DisallowUnknownFields()
+		if err := d.Decode(&back); err != nil {
+			t.Fatal(err)
+		}
+		if err := Verify(back, pub); err != nil {
+			t.Fatalf("version %d: decoded file does not verify: %v", version, err)
+		}
+
+		// Versions go up by one each publish, and the version is covered by
+		// the signature, so an old snapshot cannot pass as a newer one.
+		if i > 0 {
+			if s.Version != prev.Version+1 {
+				t.Fatalf("version went from %d to %d", prev.Version, s.Version)
+			}
+			if s.Signature == prev.Signature {
+				t.Fatalf("versions %d and %d share a signature", prev.Version, s.Version)
+			}
+			replay := prev
+			replay.Version = s.Version
+			if Verify(replay, pub) == nil {
+				t.Fatalf("version %d verified after its version was changed to %d", prev.Version, s.Version)
+			}
+		}
+		prev = s
+	}
+}
