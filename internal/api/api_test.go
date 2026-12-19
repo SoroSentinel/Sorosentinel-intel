@@ -9,12 +9,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -731,6 +733,163 @@ func TestSnapshotFileMustMatchItsRecord(t *testing.T) {
 		if !strings.Contains(logs.String(), `"alert":true`) {
 			t.Errorf("%s: no alert logged", name)
 		}
+	}
+}
+
+func TestAPICORSPolicy(t *testing.T) {
+	reg, _ := wording.LoadEmbedded()
+	rnd, _ := wording.NewRenderer(reg, testRenderConfig)
+	allowed := "https://playground.example"
+	s, err := New(Config{Store: &fakeStore{}, Renderer: rnd, SnapshotDir: t.TempDir(),
+		AllowedOrigins: []string{allowed}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := s.Handler()
+	target := "/v1/entities/account/" + gKey(5) + "?network=public"
+
+	preflight := func(origin string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodOptions, target, nil)
+		req.Header.Set("Origin", origin)
+		req.Header.Set("Access-Control-Request-Method", http.MethodGet)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	rec := preflight(allowed)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("allowed preflight status %d, want 204", rec.Code)
+	}
+	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != allowed {
+		t.Errorf("preflight Allow-Origin = %q, want %q", got, allowed)
+	}
+	if got := rec.Header().Get("Access-Control-Allow-Credentials"); got != "true" {
+		t.Errorf("preflight Allow-Credentials = %q, want true", got)
+	}
+	if got := rec.Header().Get("Access-Control-Allow-Methods"); got != "GET, POST" {
+		t.Errorf("preflight Allow-Methods = %q", got)
+	}
+	for _, v := range rec.Header().Values("Vary") {
+		if v == "*" {
+			t.Error("Vary must name the request headers, not *")
+		}
+	}
+
+	req := httptest.NewRequest(http.MethodGet, target, nil)
+	req.Header.Set("Origin", allowed)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET status %d: %s", rec.Code, rec.Body)
+	}
+	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != allowed {
+		t.Errorf("GET Allow-Origin = %q, want %q", got, allowed)
+	}
+	if got := rec.Header().Get("Access-Control-Allow-Credentials"); got != "true" {
+		t.Errorf("GET Allow-Credentials = %q, want true", got)
+	}
+	for _, origin := range []string{"https://evil.example", "*", "null"} {
+		for _, r := range []*httptest.ResponseRecorder{preflight(origin)} {
+			if got := r.Header().Get("Access-Control-Allow-Origin"); got != "" {
+				t.Errorf("origin %q: Allow-Origin = %q, want none", origin, got)
+			}
+			if got := r.Header().Get("Access-Control-Allow-Credentials"); got != "" {
+				t.Errorf("origin %q: Allow-Credentials = %q, want none", origin, got)
+			}
+		}
+		getReq := httptest.NewRequest(http.MethodGet, target, nil)
+		getReq.Header.Set("Origin", origin)
+		getRec := httptest.NewRecorder()
+		h.ServeHTTP(getRec, getReq)
+		if got := getRec.Header().Get("Access-Control-Allow-Origin"); got != "" || got == "*" {
+			t.Errorf("origin %q: Allow-Origin = %q, want none", origin, got)
+		}
+		if got := getRec.Header().Get("Access-Control-Allow-Credentials"); got != "" {
+			t.Errorf("origin %q: Allow-Credentials = %q, want none", origin, got)
+		}
+	}
+	if _, err := New(Config{Store: &fakeStore{}, Renderer: rnd, SnapshotDir: t.TempDir(),
+		AllowedOrigins: []string{"*"}}); err == nil {
+		t.Error("wildcard CORS origin must be rejected")
+	}
+}
+
+type slowStore struct {
+	*fakeStore
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (s *slowStore) Allowances(ctx context.Context, n entity.Network, owner string) (store.AllowancePage, error) {
+	s.once.Do(func() { close(s.entered) })
+	select {
+	case <-s.release:
+	case <-ctx.Done():
+		return store.AllowancePage{}, ctx.Err()
+	}
+	return s.fakeStore.Allowances(ctx, n, owner)
+}
+
+func TestAPIGracefulShutdown(t *testing.T) {
+	reg, _ := wording.LoadEmbedded()
+	rnd, _ := wording.NewRenderer(reg, testRenderConfig)
+	st := &slowStore{fakeStore: &fakeStore{}, entered: make(chan struct{}), release: make(chan struct{})}
+	s, err := New(Config{Store: st, Renderer: rnd, SnapshotDir: t.TempDir(), RequestTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs := HTTPServer("127.0.0.1:0", s.Handler(), slogTo(io.Discard))
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- hs.Serve(ln) }()
+	base := "http://" + ln.Addr().String()
+	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+
+	type response struct {
+		code int
+		err  error
+	}
+	slowDone := make(chan response, 1)
+	go func() {
+		resp, err := client.Get(base + allowancesPath(gKey(9), ""))
+		if err != nil {
+			slowDone <- response{err: err}
+			return
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		slowDone <- response{code: resp.StatusCode}
+	}()
+	select {
+	case <-st.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("slow request never reached the handler")
+	}
+
+	shutdownDone := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		shutdownDone <- hs.Shutdown(ctx)
+	}()
+	time.Sleep(50 * time.Millisecond) // let Shutdown close the listener while the request is active
+	close(st.release)
+	got := <-slowDone
+	if got.err != nil || got.code != http.StatusOK {
+		t.Fatalf("in-flight request after shutdown = code %d err %v, want 200", got.code, got.err)
+	}
+	if err := <-shutdownDone; err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if err := <-serveErr; !errors.Is(err, http.ErrServerClosed) {
+		t.Fatalf("Serve returned %v, want http.ErrServerClosed", err)
+	}
+	if _, err := client.Get(base + allowancesPath(gKey(9), "")); err == nil {
+		t.Fatal("request after shutdown must fail cleanly")
 	}
 }
 
