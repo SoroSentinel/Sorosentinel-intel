@@ -120,6 +120,11 @@ A live asset that fails verification is reported and treated as version 0, so
 a newer verified file still publishes. The script refuses `CI=true` and exits
 non-zero on any failure; a timer that sees a non-zero exit should alert.
 
+The script has an offline test suite: `scripts/publish-snapshot-test.sh` stubs
+`curl`, `gh` and the verifier to check that a missing snapshot dir, a failed
+verification and a non-increasing version all stop before any upload. It makes
+no GitHub API calls.
+
 Clients verify in this order and stop at the first failure: `malformed`,
 `revoked_key`, `unknown_key`, `bad_signature`, `network_mismatch`, `rollback`
 (when the client stores a `minVersion`), `stale`, `from_future`
