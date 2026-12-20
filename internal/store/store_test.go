@@ -147,6 +147,39 @@ func TestMigrateRefusesEditedOrUnknownMigration(t *testing.T) {
 	}
 }
 
+func TestMigrationChecksumTamperDetection(t *testing.T) {
+	pool := freshDB(t)
+	ctx := context.Background()
+
+	applied, err := Migrate(ctx, pool)
+	if err != nil {
+		t.Fatalf("initial migrate: %v", err)
+	}
+	if len(applied) == 0 {
+		t.Fatal("initial migrate applied no migrations")
+	}
+
+	// Re-running unmodified migrations is a clean idempotent no-op.
+	ran, err := Migrate(ctx, pool)
+	if err != nil || len(ran) != 0 {
+		t.Fatalf("idempotent re-run: ran=%v err=%v", ran, err)
+	}
+
+	// Tampering with the recorded checksum of an already-applied migration must fail startup loudly.
+	target := applied[0]
+	if _, err := pool.Exec(ctx, `UPDATE schema_migrations SET sha256 = $1 WHERE version = $2`,
+		strings.Repeat("0", 64), target); err != nil {
+		t.Fatalf("tamper checksum: %v", err)
+	}
+	_, err = Migrate(ctx, pool)
+	if err == nil {
+		t.Fatalf("migrate accepted tampered checksum for %s", target)
+	}
+	if !strings.Contains(err.Error(), target) || !strings.Contains(err.Error(), "forward-only") {
+		t.Fatalf("unexpected error for tampered checksum: %v", err)
+	}
+}
+
 type fixture struct {
 	s         *Postgres
 	pool      *pgxpool.Pool
