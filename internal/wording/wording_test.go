@@ -13,6 +13,44 @@ func testConfig() Config {
 	return Config{MethodologyURL: "https://sorosentinel.invalid/m", ReviewURL: "https://sorosentinel.invalid/r"}
 }
 
+// The standard attribution is the mandatory legal disclaimer. It must parse,
+// keep its required text and placeholders, and pass the blocklist lint.
+func TestStandardAttributionLoadsAndLints(t *testing.T) {
+	reg, err := LoadEmbedded()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, ok := reg.attributions["standard_v1"]
+	if !ok {
+		t.Fatal("standard_v1 attribution not loaded")
+	}
+	if a.ID != "standard_v1" {
+		t.Fatalf("id = %q", a.ID)
+	}
+	if strings.TrimSpace(a.Text) == "" {
+		t.Fatal("attribution text is empty")
+	}
+	if !strings.Contains(a.Text, "indicator, not a determination of intent or wrongdoing") {
+		t.Fatalf("disclaimer text missing: %q", a.Text)
+	}
+	if len(lintStatus(a.Status)) > 0 {
+		t.Fatalf("status = %q", a.Status)
+	}
+	for _, slot := range requiredAttributionSlots {
+		if !strings.Contains(a.Text, "{"+slot+"}") {
+			t.Errorf("missing required placeholder {%s}", slot)
+		}
+	}
+	if terms := reg.BlockedTerms(a.Text); len(terms) > 0 {
+		t.Fatalf("blocked terms in attribution: %v", terms)
+	}
+	for _, p := range reg.Lint() {
+		if p.Where == "attribution standard_v1" {
+			t.Fatalf("attribution lint problem: %v", p)
+		}
+	}
+}
+
 func TestEmbeddedRegistryLintsClean(t *testing.T) {
 	reg, err := LoadEmbedded()
 	if err != nil {
