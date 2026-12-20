@@ -2,6 +2,7 @@ package wording
 
 import (
 	"errors"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -171,5 +172,115 @@ func TestNewValueRejectsControlCharacters(t *testing.T) {
 		if _, err := NewValue(SlotDomain, s); err == nil {
 			t.Errorf("accepted %q", s)
 		}
+	}
+}
+
+func TestRendererNoHTMLOrLinkInjection(t *testing.T) {
+	allSlotTypes := []SlotType{
+		SlotTimestamp,
+		SlotAccount,
+		SlotAssetKey,
+		SlotContract,
+		SlotWasmHash,
+		SlotDomain,
+		SlotLedger,
+		SlotSignerKey,
+		SlotWeight,
+	}
+	payloads := []string{
+		"<script>alert(1)</script>",
+		"[click](https://evil.test)",
+		`<a href="https://evil.test">click</a>`,
+		"example.com/<script>alert(1)</script>",
+		"USDC:[click](https://evil.test)",
+		"<img src=x onerror=alert(1)>",
+	}
+
+	for _, typ := range allSlotTypes {
+		for _, payload := range payloads {
+			v, err := NewValue(typ, payload)
+			var we *Error
+			if !errors.As(err, &we) || we.Code != ErrInvalidSlotValue {
+				t.Errorf("NewValue(%q, %q): want ErrInvalidSlotValue, got value=%+v err=%v", typ, payload, v, err)
+			}
+		}
+	}
+
+	rawHTMLRe := regexp.MustCompile(`<[a-zA-Z/][^>]*>`)
+	markdownLinkRe := regexp.MustCompile(`\[[^\]]+\]\([^)]+\)`)
+
+	// Verify no embedded template or attribution contains raw HTML tags or clickable markdown links.
+	embedded, err := LoadEmbedded()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := embedded.Lint(); len(p) > 0 {
+		t.Fatalf("embedded registry lint problems: %v", p)
+	}
+	for id, tmpl := range embedded.templates {
+		if rawHTMLRe.MatchString(tmpl.Text) {
+			t.Errorf("template %q contains raw HTML: %q", id, tmpl.Text)
+		}
+		if markdownLinkRe.MatchString(tmpl.Text) {
+			t.Errorf("template %q contains markdown link: %q", id, tmpl.Text)
+		}
+	}
+	for id, attr := range embedded.attributions {
+		if rawHTMLRe.MatchString(attr.Text) {
+			t.Errorf("attribution %q contains raw HTML: %q", id, attr.Text)
+		}
+		if markdownLinkRe.MatchString(attr.Text) {
+			t.Errorf("attribution %q contains markdown link: %q", id, attr.Text)
+		}
+	}
+
+	// Verify an approved template renders clean prose with no HTML/markdown links and passes blocklist lint.
+	reg, err := NewRegistry(
+		[]Template{{
+			ID:           "domain.check.v1",
+			SignalLevels: []signal.Public{signal.Caution},
+			Text:         "Domain {domain} observed as of {as_of}.",
+			Slots:        map[string]SlotType{"domain": SlotDomain},
+			Attribution:  "a_v1",
+			Status:       StatusApproved,
+		}},
+		[]Attribution{{
+			ID:     "a_v1",
+			Status: StatusApproved,
+			Text:   "{method} {ruleset_version} {as_of}. This is an indicator, not a determination of intent or wrongdoing. {methodology_url} {review_url}",
+		}},
+		Blocklist{Terms: []string{"scam", "fraud", "malicious", "designed to"}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rnd, err := NewRenderer(reg, testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dom, err := NewValue(SlotDomain, "example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmt, err := rnd.Render(Request{
+		TemplateID:     "domain.check.v1",
+		Level:          signal.Caution,
+		AsOf:           time.Date(2026, 10, 26, 14, 2, 0, 0, time.UTC),
+		Method:         "D-HOME-DOMAIN",
+		RulesetVersion: "2026.10.1",
+		Slots:          map[string]Value{"domain": dom},
+	})
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+	rendered := stmt.Text + "\n" + stmt.Attribution
+	if rawHTMLRe.MatchString(rendered) {
+		t.Errorf("rendered statement contains raw HTML: %q", rendered)
+	}
+	if markdownLinkRe.MatchString(rendered) {
+		t.Errorf("rendered statement contains markdown link: %q", rendered)
+	}
+	if blocked := reg.BlockedTerms(rendered); len(blocked) > 0 {
+		t.Errorf("rendered statement failed blocklist lint: %v", blocked)
 	}
 }
