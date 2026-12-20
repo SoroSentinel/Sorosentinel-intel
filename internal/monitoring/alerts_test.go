@@ -3,6 +3,7 @@ package monitoring_test
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -384,6 +385,85 @@ func TestCommittedArtifactsMatchTable(t *testing.T) {
 			t.Errorf("policy %v lost its runbook labels", d["displayName"])
 		}
 	}
+}
+
+// checkMonitoringConfigInSync compares a committed monitoring artifact with the
+// bytes the Go generator produces for it. A drift returns an error that names
+// the file, both sizes, the first differing byte and the command that fixes it,
+// so the failure is actionable without reading this test (intel #228).
+func checkMonitoringConfigInSync(relPath string, committed, generated []byte) error {
+	if bytes.Equal(committed, generated) {
+		return nil
+	}
+	first := 0
+	for first < len(committed) && first < len(generated) && committed[first] == generated[first] {
+		first++
+	}
+	return fmt.Errorf("%s is out of sync with Go monitoring definitions (committed %d bytes, generated %d bytes, first diff at byte %d); run `go run ./cmd/gen-alerts` (or `make gen-alerts`) to regenerate",
+		relPath, len(committed), len(generated), first)
+}
+
+// TestMonitoringConfigsInSync keeps deploy/monitoring in lock step with the Go
+// generator and proves a drift fails with the command that regenerates it.
+func TestMonitoringConfigsInSync(t *testing.T) {
+	configs := []struct {
+		relPath string
+		render  func() ([]byte, error)
+	}{
+		{"deploy/monitoring/alert-policies.json", monitoring.RenderAlertPolicies},
+		{"deploy/monitoring/log-metrics.json", monitoring.RenderLogMetrics},
+	}
+	t.Run("committed_files_match_in_memory_generator", func(t *testing.T) {
+		for _, cfg := range configs {
+			generated, err := cfg.render()
+			if err != nil {
+				t.Fatalf("%s: render: %v", cfg.relPath, err)
+			}
+			if len(generated) == 0 {
+				t.Fatalf("%s: the generator returned no bytes", cfg.relPath)
+			}
+			committed, err := os.ReadFile(filepath.Join("..", "..", cfg.relPath))
+			if err != nil {
+				t.Fatalf("%s: read committed file: %v", cfg.relPath, err)
+			}
+			if len(committed) == 0 {
+				t.Fatalf("%s: the committed file is empty", cfg.relPath)
+			}
+			if err := checkMonitoringConfigInSync(cfg.relPath, committed, generated); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	t.Run("drift_detection_reports_actionable_gen_alerts_command", func(t *testing.T) {
+		for _, cfg := range configs {
+			generated, err := cfg.render()
+			if err != nil {
+				t.Fatalf("%s: render: %v", cfg.relPath, err)
+			}
+			flipped := append([]byte(nil), generated...)
+			flipped[len(flipped)/2] ^= 0xff
+			drifts := map[string][]byte{
+				"flipped byte":     flipped,
+				"trailing newline": append(append([]byte(nil), generated...), '\n'),
+				"truncated":        append([]byte(nil), generated[:len(generated)/2]...),
+			}
+			for name, drifted := range drifts {
+				if bytes.Equal(generated, drifted) {
+					t.Fatalf("%s: %s mutation did not change the bytes", cfg.relPath, name)
+				}
+				err := checkMonitoringConfigInSync(cfg.relPath, generated, drifted)
+				if err == nil {
+					t.Errorf("%s: %s drift went undetected", cfg.relPath, name)
+					continue
+				}
+				for _, want := range []string{cfg.relPath, "cmd/gen-alerts", "make gen-alerts"} {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("%s: %s drift error %q does not mention %q", cfg.relPath, name, err, want)
+					}
+				}
+			}
+		}
+	})
 }
 
 // TestCountFieldsMapToCloudNumbers pins the two counts onto the two Cloud numbers
