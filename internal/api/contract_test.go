@@ -243,8 +243,22 @@ func (s *schemaSet) walk(root, sch map[string]any, doc any, at string, errs *[]s
 			}
 			s.walk(target, next, doc, at, errs)
 		case "type":
-			if !hasType(doc, val.(string)) {
-				fail("type %T, want %s", doc, val)
+			switch t := val.(type) {
+			case string:
+				if !hasType(doc, t) {
+					fail("type %T, want %s", doc, t)
+				}
+			case []any:
+				ok := false
+				for _, sub := range t {
+					if hasType(doc, sub.(string)) {
+						ok = true
+						break
+					}
+				}
+				if !ok {
+					fail("type %T, want any of %v", doc, t)
+				}
 			}
 		case "enum":
 			found := false
@@ -331,6 +345,10 @@ func (s *schemaSet) walk(root, sch map[string]any, doc any, at string, errs *[]s
 		case "minimum":
 			if f, ok := doc.(float64); ok && f < val.(float64) {
 				fail("%v < minimum %v", f, val)
+			}
+		case "maximum":
+			if f, ok := doc.(float64); ok && f > val.(float64) {
+				fail("%v > maximum %v", f, val)
 			}
 		case "format":
 			str, ok := doc.(string)
