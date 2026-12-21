@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -519,6 +520,32 @@ func TestFetcherSizeCapAndSlowlorisTimeout(t *testing.T) {
 			time.Sleep(20 * time.Millisecond)
 		}
 	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// TestCanceledFetchNeverReportsSuccess pins the transport race where a
+// canceled context surfaces as a clean EOF mid-body: Get must return the
+// cancellation, not a successful empty result.
+func TestCanceledFetchNeverReportsSuccess(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f := New()
+	f.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		cancel()
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{},
+			Body:       io.NopCloser(strings.NewReader("")),
+			Request:    req,
+		}, nil
+	})}
+	res, err := f.Get(ctx, "https://example.com/.well-known/stellar.toml")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("want context.Canceled, got %v (result %+v)", err, res)
+	}
 }
 
 func TestFetcherEncodingAndStatusCodes(t *testing.T) {
