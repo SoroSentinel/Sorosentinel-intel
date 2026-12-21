@@ -103,7 +103,7 @@ go run ./cmd/intel-api -snapshot-dir ./snapshots -db "$INTEL_DATABASE_URL"
 # (See verifying-snapshots for test vectors and format spec)
 ```
 
-Detailed guide: [Verifying a snapshot yourself](verifying-snapshots.html) and [What Intel publishes](reference/intel-signals.html).
+Query the read API with `curl`: [Intel API quickstart](api-quickstart.html). Detailed guide: [Verifying a snapshot yourself](verifying-snapshots.html) and [What Intel publishes](reference/intel-signals.html).
 
 ## Core invariants
 
@@ -120,6 +120,7 @@ Detailed guide: [Verifying a snapshot yourself](verifying-snapshots.html) and [W
 - [What Guard reports](reference/guard-findings.html) — 8 finding codes and 7 not-checked codes.
 - [What Scan reports](reference/scan-indicators.html) — 7 capability indicators, interface validation rules, and caps.
 - [What Intel publishes](reference/intel-signals.html) — 4 public signal names (`consistent`, `no_signals`, `caution`, `high_caution`).
+- [Intel API quickstart](api-quickstart.html) — `curl` requests and real responses for entity lookups, batch lookups, allowances and errors.
 - [Verifying a snapshot yourself](verifying-snapshots.html) — snapshot format specification and shared test vectors.
 - [Measurements](measurements.html): Guard over 12,000 mainnet and 11,518 testnet transactions. Decode rate, how often each finding fires, and latency.
 - [Check in SoroSentinel links](check-links.html): the URL format a wallet or dApp can use to send someone to a check of one transaction.

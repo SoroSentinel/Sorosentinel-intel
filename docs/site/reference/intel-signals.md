@@ -17,6 +17,8 @@ Intel observes the ledger and publishes what it saw. It publishes **four** signa
 
 Automated checks alone can produce at most `caution`. Reaching `high_caution` requires a human review, and the tool that would record one does not exist yet, so today `high_caution` is unreachable through the product. The internal-to-public mapping is a single function (`internal/signal`), and an unrecognized internal level is an error rather than a default to a reassuring name. Internal working labels never appear in an API response, a snapshot or a lookup page.
 
+To see these fields in real API responses, with `curl` requests to copy, read the [Intel API quickstart](../api-quickstart.html).
+
 ## What every published statement carries
 
 - **`as_of`** — the time the underlying data was checked. Verdict logic never reads the wall clock; `as_of` is an input and is stored.
