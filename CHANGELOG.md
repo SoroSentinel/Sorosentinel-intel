@@ -5,6 +5,11 @@ All notable changes to this repository. Versions follow [Semantic Versioning](ht
 ## [Unreleased]
 
 - `scripts/upgrade-p30.sh --dry-run`: prints the cooldown state and each step the Protocol 30 upgrade would run, executes none, changes no file and exits 0 (also before the cooldown has elapsed); unknown arguments exit 2; `--help` added. Documented in `docs/runbooks/protocol-upgrade.md` (#196).
+- Read API errors use one envelope, `{"error":{"code","message","request_id"}}`, on every handler, with each code's fixed message in one catalog and every code documented as `ErrorCode` in `intel.v1.yaml`. Every response carries an `X-Request-Id` header that matches the error's `request_id` and the request's log line. **Breaking for clients that read `error` as a string;** the codes themselves are unchanged (#262).
+- `scripts/sync-docs.sh --check` prints a diff summary for every drifted copy (lines to add and remove and the start of the diff) and a final count, and is covered by tests that prove it writes nothing (#256).
+- `go test ./deploy/` validates `deploy/docker-compose.yml`: env-var placeholders for every credential, required variables fail closed, no secret-shaped value, testnet only, loopback-only port, pinned images; `docs/runbooks/local-demo.md` documents every variable (#263).
+- Docs site: Intel API quickstart with `curl` examples for entity lookups, `batchGet`, allowances and errors, replayed against the API by a test (#257).
+
 - Docs site: measurements page updated with the effects coverage after Guard added DEX offers and claimable balances (mainnet `NC-OPERATION-EFFECTS` 68% → 41%).
 - Docs site: "Check in SoroSentinel links" page documenting the playground link format, `sorosentinel link` and `checkUrl()` (BUILD_PLAN_SOLID S5 step 1).
 - Snapshot publishing implemented: `cmd/snapshot-verify` (offline verification against a pinned key) and `scripts/publish-snapshot.sh` (verify, compare version with the live release asset, upload only if higher, refuse CI), per the runbook's contract (BUILD_PLAN_SOLID S1 step 2; host and token still gated by G2/G3).
