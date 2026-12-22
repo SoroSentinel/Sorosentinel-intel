@@ -4,8 +4,9 @@
 #
 # Usage: scripts/sync-docs.sh [--check]
 #   (no flag)  write files into this repo and the sibling repos
-#   --check    write nothing; exit 1 if any reachable target is out of date
-#              (sibling repos that are not checked out are skipped)
+#   --check    write nothing; exit 1 if any reachable target is out of date,
+#              printing a diff summary for each (sibling repos that are not
+#              checked out are skipped). Exit 0 when every target matches.
 #
 # Sibling repo paths default to ../Sorosentinel-guard and ../Sorosentinel-scan;
 # override with GUARD_REPO / SCAN_REPO. Opening PRs in those repos stays manual.
@@ -26,13 +27,37 @@ esac
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 STALE=0
+STALE_FILES=0
+# Diff lines shown per drifted file in --check mode; the counts cover all of it.
+DIFF_LINES="${SYNC_DOCS_DIFF_LINES:-20}"
+
+# summarize <dest> <generated file>: one "out of date" line with the number of
+# lines to add and remove, then the start of the unified diff, all on stderr.
+summarize() {
+  if [ ! -e "$1" ]; then
+    echo "out of date: $1 (missing; $(wc -l < "$2" | tr -d ' ') lines to add)" >&2
+    return
+  fi
+  # Drop diff's two file-name lines so a "+++"/"---" content line still counts.
+  diff -u "$1" "$2" | tail -n +3 > "$TMP/drift.diff" || true
+  added=$(grep -c '^+' "$TMP/drift.diff" || true)
+  removed=$(grep -c '^-' "$TMP/drift.diff" || true)
+  echo "out of date: $1 (+$added -$removed lines)" >&2
+  head -n "$DIFF_LINES" "$TMP/drift.diff" | sed 's/^/    /' >&2
+  total=$(wc -l < "$TMP/drift.diff")
+  if [ "$total" -gt "$DIFF_LINES" ]; then
+    echo "    ... $((total - DIFF_LINES)) more diff lines" >&2
+  fi
+}
 
 # emit <dest> <generated file>: write it, or compare it in --check mode.
+# --check only reads <dest>; every file it creates is under $TMP.
 emit() {
   if [ "$MODE" = check ]; then
     if ! cmp -s "$2" "$1"; then
-      echo "out of date: $1" >&2
+      summarize "$1" "$2"
       STALE=1
+      STALE_FILES=$((STALE_FILES + 1))
     fi
   else
     mkdir -p "$(dirname "$1")"
@@ -91,7 +116,10 @@ for pair in "guard:$GUARD_REPO" "scan:$SCAN_REPO"; do
   done
 done
 
-if [ "$MODE" = check ] && [ "$STALE" -ne 0 ]; then
-  echo "run scripts/sync-docs.sh to regenerate" >&2
-  exit 1
+if [ "$MODE" = check ]; then
+  if [ "$STALE" -ne 0 ]; then
+    echo "$STALE_FILES file(s) out of date; run scripts/sync-docs.sh to regenerate" >&2
+    exit 1
+  fi
+  echo "docs in sync" >&2
 fi

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -19,6 +20,9 @@ import (
 	"time"
 
 	"github.com/stellar/go-stellar-sdk/strkey"
+	"go.yaml.in/yaml/v3"
+
+	"github.com/SoroSentinel/Sorosentinel-intel/schemas"
 
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/entity"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/pipeline"
@@ -192,7 +196,7 @@ func decode[T any](t *testing.T, rec *httptest.ResponseRecorder) T {
 
 func errorCode(t *testing.T, rec *httptest.ResponseRecorder) string {
 	t.Helper()
-	return decode[errorBody](t, rec).Error
+	return decode[errorBody](t, rec).Error.Code
 }
 
 func TestKnownEntityCautionWithFacts(t *testing.T) {
@@ -373,6 +377,46 @@ func TestInvalidInputIsRejectedWithoutReflection(t *testing.T) {
 	}
 }
 
+func TestGetEntityValidationErrors(t *testing.T) {
+	g := gKey(5)
+	badChecksum := g[:55] + map[bool]string{true: "A", false: "B"}[g[55] != 'A']
+	overlong := strings.Repeat("A", 400)
+	cases := []struct {
+		name, path, code, echo string
+	}{
+		{"unknown type", entityPath("liquidity_pool", g, "public"), string(entity.ErrUnknownType), "liquidity_pool"},
+		{"empty id", "/v1/entities/account/?network=public", string(entity.ErrInvalidKey), ""},
+		{"path traversal", "/v1/entities/account/..%2F..%2Fetc%2Fpasswd?network=public", string(entity.ErrInvalidKey), "passwd"},
+		{"overlong id", entityPath("account", g+overlong, "public"), string(entity.ErrInvalidKey), overlong},
+		{"invalid strkey", entityPath("account", badChecksum, "public"), string(entity.ErrInvalidKey), badChecksum},
+	}
+	h := newServer(t, &fakeStore{}, "", nil)
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			rec := do(t, h, "GET", c.path, "", nil)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status %d, want 400: %s", rec.Code, rec.Body)
+			}
+			e := decode[errorBody](t, rec).Error
+			if e.Code != c.code {
+				t.Errorf("code %q, want %q", e.Code, c.code)
+			}
+			if e.Message != errorCatalog[c.code] {
+				t.Errorf("message %q, want the catalog message %q", e.Message, errorCatalog[c.code])
+			}
+			raw := rec.Body.String()
+			if c.echo != "" && strings.Contains(raw, c.echo) {
+				t.Errorf("error body reflects input %q: %s", c.echo, raw)
+			}
+			for _, stack := range []string{"goroutine", "runtime.", ".go:"} {
+				if strings.Contains(raw, stack) {
+					t.Errorf("error body contains a stack trace marker %q: %s", stack, raw)
+				}
+			}
+		})
+	}
+}
+
 func batchBody(t *testing.T, es ...Entity) []byte {
 	t.Helper()
 	b, err := json.Marshal(batchRequest{Entities: es})
@@ -457,6 +501,57 @@ func TestBatchLimits(t *testing.T) {
 				t.Errorf("%s: store was queried for a rejected request", c.name)
 			}
 		}
+	}
+}
+
+func TestBatchGetCapAndDeduplication(t *testing.T) {
+	g := gKey(5)
+	muxed := mKey(t, g, 7)
+
+	// Above the cap the request is rejected before any store work happens.
+	over := make([]Entity, MaxBatch+1)
+	for i := range over {
+		over[i] = Entity{"public", "account", g}
+	}
+	st := &fakeStore{}
+	rec := do(t, newServer(t, st, "", nil), "POST", "/v1/entities:batchGet", "application/json", batchBody(t, over...))
+	if rec.Code != http.StatusBadRequest || errorCode(t, rec) != codeTooManyEntities {
+		t.Fatalf("over-cap: status %d body %s", rec.Code, rec.Body)
+	}
+	if len(st.asked) != 0 {
+		t.Errorf("over-cap batch reached the store: %+v", st.asked)
+	}
+
+	// An empty batch is rejected (OpenAPI minItems: 1).
+	rec = do(t, newServer(t, &fakeStore{}, "", nil), "POST", "/v1/entities:batchGet", "application/json", []byte(`{"entities":[]}`))
+	if rec.Code != http.StatusBadRequest || errorCode(t, rec) != codeInvalidBody {
+		t.Fatalf("empty: status %d body %s", rec.Code, rec.Body)
+	}
+
+	// Duplicate keys — the same account twice and once again as a muxed M...
+	// form — are one distinct key for the store, while the response keeps one
+	// entry per requested entity, in request order.
+	st = &fakeStore{results: map[string]store.LookupResult{"public|account|" + g: {}}}
+	rec = do(t, newServer(t, st, "", nil), "POST", "/v1/entities:batchGet", "application/json", batchBody(t,
+		Entity{"public", "account", g},
+		Entity{"public", "account", muxed},
+		Entity{"public", "account", g},
+	))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("dedup: status %d body %s", rec.Code, rec.Body)
+	}
+	got := decode[batchResponse](t, rec).Results
+	if len(got) != 3 {
+		t.Fatalf("dedup: %d results, want 3 (one per requested entity)", len(got))
+	}
+	for i, res := range got {
+		if res.Entity.Key != g {
+			t.Errorf("result %d key %q, want %q", i, res.Entity.Key, g)
+		}
+	}
+	want := store.LookupKey{Network: entity.Public, Type: entity.Account, Key: g}
+	if len(st.asked) != 1 || st.asked[0] != want {
+		t.Errorf("dedup: store asked %+v, want a single key %+v", st.asked, want)
 	}
 }
 
@@ -791,4 +886,282 @@ func TestRateLimiting(t *testing.T) {
 	if recOther.Code == http.StatusTooManyRequests {
 		t.Fatalf("different IP should not be rate limited")
 	}
+}
+
+// Every route answers a method it does not serve with 405, an Allow header
+// naming the one method it does serve, and the JSON error body; the store is
+// never consulted (#214).
+func TestAPIMethodNotAllowed(t *testing.T) {
+	routes := []struct {
+		path, allow string
+	}{
+		{entityPath("account", gKey(5), "public"), http.MethodGet},
+		{"/v1/allowances/" + gKey(5) + "?network=public", http.MethodGet},
+		{"/v1/snapshots/latest?network=public", http.MethodGet},
+		{"/v1/entities:batchGet", http.MethodPost},
+	}
+	wrong := []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete}
+	for _, r := range routes {
+		st := &fakeStore{}
+		h := newServer(t, st, "", nil)
+		for _, method := range wrong {
+			if method == r.allow {
+				continue
+			}
+			rec := do(t, h, method, r.path, "application/json", []byte(`{}`))
+			if rec.Code != http.StatusMethodNotAllowed {
+				t.Errorf("%s %s: status %d, want 405", method, r.path, rec.Code)
+				continue
+			}
+			if got := rec.Header().Get("Allow"); got != r.allow {
+				t.Errorf("%s %s: Allow = %q, want %q", method, r.path, got, r.allow)
+			}
+			if got := rec.Header().Get("Content-Type"); got != "application/json" {
+				t.Errorf("%s %s: Content-Type = %q", method, r.path, got)
+			}
+			if code := errorCode(t, rec); code != codeMethodNotAllowed {
+				t.Errorf("%s %s: error = %q, want %q", method, r.path, code, codeMethodNotAllowed)
+			}
+		}
+		if len(st.asked) != 0 {
+			t.Errorf("%s: store consulted on a rejected method: %v", r.path, st.asked)
+		}
+	}
+}
+
+// TestAPIErrorEnvelopeConsistency drives every error code the API returns
+// through the real handler stack and checks that each response is the one
+// documented envelope: {"error":{"code","message","request_id"}}, nothing
+// else, with the catalog message for its code and the request ID from the
+// X-Request-Id header. It fails if a code in errorCatalog is never produced
+// here, or if the catalog and the OpenAPI ErrorCode enum disagree.
+func TestAPIErrorEnvelopeConsistency(t *testing.T) {
+	validBatch := func(n int) []byte {
+		items := make([]string, n)
+		for i := range items {
+			items[i] = `{"network":"testnet","type":"account","key":"` + gKey(byte(i%200+1)) + `"}`
+		}
+		return []byte(`{"entities":[` + strings.Join(items, ",") + `]}`)
+	}
+	limited, err := New(Config{
+		Store: &fakeStore{}, Renderer: mustRenderer(t), SnapshotDir: t.TempDir(),
+		Now: func() time.Time { return testNow }, RateLimit: 0.001, BurstLimit: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	limitedHandler := limited.Handler()
+
+	cases := []struct {
+		name        string
+		handler     http.Handler
+		method      string
+		target      string
+		contentType string
+		body        []byte
+		status      int
+		code        string
+	}{
+		{"unknown path", nil, "GET", "/v2/nothing", "", nil, 404, codeNotFound},
+		{"unknown snapshot", nil, "GET", "/v1/snapshots/9?network=testnet", "", nil, 404, codeNotFound},
+		{"wrong method", nil, "DELETE", "/v1/snapshots/latest?network=testnet", "", nil, 405, codeMethodNotAllowed},
+		{"repeated network", nil, "GET", entityPath("account", gKey(1), "testnet") + "&network=public", "", nil, 400, codeInvalidQuery},
+		{"bad version", nil, "GET", "/v1/snapshots/zero?network=testnet", "", nil, 400, codeInvalidVersion},
+		{"unparsable body", nil, "POST", "/v1/entities:batchGet", "application/json", []byte("{"), 400, codeInvalidBody},
+		{"empty batch", nil, "POST", "/v1/entities:batchGet", "application/json", []byte(`{"entities":[]}`), 400, codeInvalidBody},
+		{"body too large", nil, "POST", "/v1/entities:batchGet", "application/json", bytes.Repeat([]byte(" "), MaxBodyBytes+1), 413, codeBodyTooLarge},
+		{"not json", nil, "POST", "/v1/entities:batchGet", "text/plain", validBatch(1), 415, codeUnsupportedMedia},
+		{"batch too big", nil, "POST", "/v1/entities:batchGet", "application/json", validBatch(MaxBatch + 1), 400, codeTooManyEntities},
+		{"store failure", newServer(t, &fakeStore{err: errors.New("db down")}, "", nil), "GET", entityPath("account", gKey(1), "testnet"), "", nil, 500, codeInternal},
+		{"handler panic", newServer(t, panicStore{&fakeStore{}}, "", nil), "GET", entityPath("account", gKey(1), "testnet"), "", nil, 500, codeInternal},
+		{"store timeout", newServer(t, &fakeStore{err: context.DeadlineExceeded}, "", nil), "GET", entityPath("account", gKey(1), "testnet"), "", nil, 503, codeUnavailable},
+		{"unknown network", nil, "GET", entityPath("account", gKey(1), "mars"), "", nil, 400, string(entity.ErrUnknownNetwork)},
+		{"unknown snapshot network", nil, "GET", "/v1/snapshots/latest?network=mars", "", nil, 400, string(entity.ErrUnknownNetwork)},
+		{"unknown type", nil, "GET", entityPath("planet", gKey(1), "testnet"), "", nil, 400, string(entity.ErrUnknownType)},
+		{"invalid key", nil, "GET", entityPath("account", "GNOTAKEY", "testnet"), "", nil, 400, string(entity.ErrInvalidKey)},
+		{"invalid allowance account", nil, "GET", "/v1/allowances/GNOTAKEY", "", nil, 400, string(entity.ErrInvalidKey)},
+		// A muxed account is resolved to its G account, but a muxed asset issuer is refused.
+		{"muxed asset issuer", nil, "GET", entityPath("asset", "USDC:"+mKey(t, gKey(1), 7), "testnet"), "", nil, 400, string(entity.ErrMuxedNotNormalized)},
+		{"non-ascii domain", nil, "GET", entityPath("domain", "ex\u00e4mple.com", "testnet"), "", nil, 400, string(entity.ErrNonASCII)},
+		{"rate limited", limitedHandler, "GET", entityPath("account", gKey(1), "testnet"), "", nil, 429, codeRateLimited},
+	}
+
+	// Spend the limited server's only token so its case is the second request.
+	do(t, limitedHandler, "GET", entityPath("account", gKey(1), "testnet"), "", nil)
+
+	defaultHandler := newServer(t, &fakeStore{}, "", nil)
+	produced := map[string]bool{}
+	seenIDs := map[string]bool{}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := tc.handler
+			if h == nil {
+				h = defaultHandler
+			}
+			rec := do(t, h, tc.method, tc.target, tc.contentType, tc.body)
+			if rec.Code != tc.status {
+				t.Fatalf("status = %d, want %d; body %s", rec.Code, tc.status, rec.Body)
+			}
+			if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+				t.Errorf("Content-Type = %q", ct)
+			}
+			raw := rec.Body.Bytes()
+			var shape map[string]map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &shape); err != nil {
+				t.Fatalf("body is not the envelope: %v: %s", err, raw)
+			}
+			if len(shape) != 1 || len(shape["error"]) != 3 {
+				t.Fatalf("envelope must be exactly error{code,message,request_id}: %s", raw)
+			}
+			var body errorBody
+			dec := json.NewDecoder(bytes.NewReader(raw))
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&body); err != nil {
+				t.Fatalf("decode envelope: %v: %s", err, raw)
+			}
+			e := body.Error
+			if e.Code != tc.code {
+				t.Errorf("code = %q, want %q", e.Code, tc.code)
+			}
+			if want := errorCatalog[tc.code]; want == "" || e.Message != want {
+				t.Errorf("message = %q, want the catalog message %q", e.Message, want)
+			}
+			if id := rec.Header().Get(requestIDHeader); e.RequestID == "" || e.RequestID != id {
+				t.Errorf("request_id = %q, X-Request-Id = %q", e.RequestID, id)
+			}
+			if len(e.RequestID) != 16 || strings.Trim(e.RequestID, "0123456789abcdef") != "" {
+				t.Errorf("request_id %q is not 16 lowercase hex characters", e.RequestID)
+			}
+			if seenIDs[e.RequestID] {
+				t.Errorf("request_id %q reused", e.RequestID)
+			}
+			seenIDs[e.RequestID] = true
+			// Errors never echo request input.
+			for _, echo := range []string{"mars", "planet", "GNOTAKEY", "zero", "nothing"} {
+				if strings.Contains(string(raw), echo) {
+					t.Errorf("error body echoes request input %q: %s", echo, raw)
+				}
+			}
+			produced[e.Code] = true
+		})
+	}
+
+	for code := range errorCatalog {
+		if !produced[code] {
+			t.Errorf("errorCatalog code %q is never produced by this test; add a case", code)
+		}
+	}
+	if documented := openAPIErrorCodes(t); !equalSets(documented, errorCatalog) {
+		t.Errorf("OpenAPI ErrorCode enum %v does not match errorCatalog", documented)
+	}
+}
+
+func TestAPIErrorCatalogUsesNoBlockedTerms(t *testing.T) {
+	reg, err := wording.LoadEmbedded()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for code, message := range errorCatalog {
+		if blocked := reg.BlockedTerms(message); len(blocked) > 0 {
+			t.Errorf("%s: message uses blocked terms %v", code, blocked)
+		}
+		if strings.Contains(strings.ToLower(message), "safe") {
+			t.Errorf("%s: message says safe", code)
+		}
+		for _, internal := range []string{"benign", "unknown", "suspicious", "malicious"} {
+			if strings.Contains(strings.ToLower(message), internal) {
+				t.Errorf("%s: message names internal level %q", code, internal)
+			}
+		}
+	}
+}
+
+func TestAPIErrorWithUncataloguedCodeFailsClosed(t *testing.T) {
+	rec := httptest.NewRecorder()
+	rec.Header().Set(requestIDHeader, "0123456789abcdef")
+	writeError(rec, http.StatusBadRequest, "not_a_code")
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	e := decode[errorBody](t, rec).Error
+	if e.Code != codeInternal || e.Message != errorCatalog[codeInternal] || e.RequestID != "0123456789abcdef" {
+		t.Errorf("uncatalogued code produced %+v", e)
+	}
+}
+
+func TestAPIRequestIDOnSuccessAndInLog(t *testing.T) {
+	var logged bytes.Buffer
+	s, err := New(Config{
+		Store: &fakeStore{}, Renderer: mustRenderer(t), SnapshotDir: t.TempDir(),
+		Now: func() time.Time { return testNow }, Log: slog.New(slog.NewJSONHandler(&logged, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := do(t, s.Handler(), "GET", entityPath("account", gKey(1), "testnet"), "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	id := rec.Header().Get(requestIDHeader)
+	if len(id) != 16 {
+		t.Fatalf("X-Request-Id = %q", id)
+	}
+	if !strings.Contains(logged.String(), `"request_id":"`+id+`"`) {
+		t.Errorf("log line does not carry the response's request ID %s: %s", id, logged.String())
+	}
+	// A client cannot choose its ID.
+	req := httptest.NewRequest("GET", entityPath("account", gKey(1), "testnet"), nil)
+	req.Header.Set(requestIDHeader, "attacker-chosen")
+	rec = httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Header().Get(requestIDHeader) == "attacker-chosen" {
+		t.Error("client-sent X-Request-Id was echoed")
+	}
+}
+
+func mustRenderer(t *testing.T) *wording.Renderer {
+	t.Helper()
+	reg, err := wording.LoadEmbedded()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rnd, err := wording.NewRenderer(reg, testRenderConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rnd
+}
+
+// openAPIErrorCodes reads components.schemas.ErrorCode.enum from the OpenAPI document.
+func openAPIErrorCodes(t *testing.T) []string {
+	t.Helper()
+	raw, err := schemas.FS.ReadFile("openapi/intel.v1.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Components struct {
+			Schemas struct {
+				ErrorCode struct {
+					Enum []string `yaml:"enum"`
+				} `yaml:"ErrorCode"`
+			} `yaml:"schemas"`
+		} `yaml:"components"`
+	}
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	return doc.Components.Schemas.ErrorCode.Enum
+}
+
+func equalSets(list []string, catalog map[string]string) bool {
+	if len(list) != len(catalog) {
+		return false
+	}
+	for _, code := range list {
+		if _, ok := catalog[code]; !ok {
+			return false
+		}
+	}
+	return true
 }

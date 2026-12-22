@@ -220,6 +220,11 @@ func (f *Fetcher) Get(ctx context.Context, rawURL string) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
+	// Canceling the context mid-body can surface as a clean EOF from the
+	// transport; never report a canceled fetch as a complete response.
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	if len(body) > MaxBodyBytes {
 		return Result{}, ErrTooLarge
 	}
