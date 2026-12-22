@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/stellar/go-stellar-sdk/strkey"
+	"github.com/stellar/go-stellar-sdk/xdr"
 
 	"github.com/SoroSentinel/Sorosentinel-intel/schemas"
 )
@@ -160,16 +161,20 @@ func TestCanonicalKeyEdgeCasesForAllEntityTypes(t *testing.T) {
 
 func muxedAccount(t *testing.T, account string, id uint64) string {
 	t.Helper()
-	var m strkey.MuxedAccount
-	if err := m.SetAccountID(account); err != nil {
-		t.Fatal(err)
-	}
-	m.SetID(id)
-	addr, err := m.Address()
+	raw, err := strkey.Decode(strkey.VersionByteAccountID, account)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return addr
+	var key xdr.Uint256
+	copy(key[:], raw)
+	m := xdr.MuxedAccount{
+		Type: xdr.CryptoKeyTypeKeyTypeMuxedEd25519,
+		Med25519: &xdr.MuxedAccountMed25519{
+			Id:      xdr.Uint64(id),
+			Ed25519: key,
+		},
+	}
+	return m.Address()
 }
 
 func TestNormalizeAccountInput(t *testing.T) {
@@ -217,8 +222,8 @@ func flipBase32(b byte) byte {
 func TestNormalizeAssetInput(t *testing.T) {
 	const (
 		account = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"
-		other   = "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
 	)
+	other := strkey.MustEncode(strkey.VersionByteAccountID, bytes.Repeat([]byte{2}, 32))
 	muxed := muxedAccount(t, other, 99)
 	cases := []struct {
 		name    string
