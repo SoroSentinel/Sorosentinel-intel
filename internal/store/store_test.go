@@ -7,8 +7,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"os"
 	"io/fs"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,6 +24,7 @@ import (
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/signal"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/snapshot"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/verdict"
+	"github.com/SoroSentinel/Sorosentinel-intel/migrations"
 )
 
 // Integration tests need a disposable Postgres 16 server, e.g.
