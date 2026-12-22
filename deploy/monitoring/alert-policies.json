@@ -362,6 +362,42 @@
         "conditionThreshold": {
           "aggregations": [
             {
+              "alignmentPeriod": "600s",
+              "crossSeriesReducer": "REDUCE_SUM",
+              "perSeriesAligner": "ALIGN_SUM"
+            }
+          ],
+          "comparison": "COMPARISON_GT",
+          "duration": "0s",
+          "filter": "metric.\"logging.googleapis.com/user/intel_ledger_lag_high\"",
+          "thresholdValue": 0,
+          "trigger": {
+            "count": 1
+          }
+        },
+        "displayName": "LEDGER_LAG_HIGH"
+      }
+    ],
+    "displayName": "intel: Intel ingestion is far behind the network",
+    "notificationChannels": [
+      "projects/PROJECT_ID/notificationChannels/CHANNEL_ID"
+    ],
+    "userLabels": {
+      "alert_id": "LEDGER_LAG_HIGH",
+      "component": "intel-worker",
+      "first_action": "Compare ledger_lag with the previous alert: if it is shrinking the worker is catching up, if not, find out why ingestion is slower than the network before the history ages out.",
+      "runbook": "docs/runbooks/oncall-alerts.md#ledger-lag-high",
+      "severity": "ticket",
+      "summary": "The checkpoint trails the newest ledger by more than 60,480 ledgers, about half of Stellar RPC's seven-day retention. Ingestion is running, but if it keeps falling behind it will hit a gap."
+    }
+  },
+  {
+    "combiner": "OR",
+    "conditions": [
+      {
+        "conditionThreshold": {
+          "aggregations": [
+            {
               "alignmentPeriod": "300s",
               "crossSeriesReducer": "REDUCE_SUM",
               "perSeriesAligner": "ALIGN_SUM"

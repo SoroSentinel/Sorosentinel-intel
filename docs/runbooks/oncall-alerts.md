@@ -385,6 +385,35 @@ failure mode, and the absence rule is what makes it loud too. `retries_exhausted
 in `INGEST_HALT` is its loud cousin — after `MaxRetries` consecutive retryable
 errors the worker gives up and pages.
 
+## LEDGER_LAG_HIGH — Intel ingestion is far behind the network
+<a id="ledger-lag-high"></a>
+
+**Rule:** one `msg="ingest lag above threshold"` line per 600 s window. The worker
+logs it, at most once per 100 committed ledgers, while the checkpoint trails the
+newest ledger by more than 60,480.
+
+**What happened.** Ingestion is running and committing ledgers, but it is further
+behind than half of the history Stellar RPC keeps (seven days, about 120,960
+ledgers). Every commit also logs `ledger_lag`, the newest ledger minus the one
+just committed, so the trend is in the same log. This is not `INGEST_LAG`: that
+one fires when nothing is processed at all.
+
+**First move.** Read two `ledger_lag` values a few minutes apart. Falling means
+the worker is catching up and the ticket only needs watching; flat or rising means
+ingestion is slower than the network, and the history it still has to read is aging
+out. Past the retention window the next ledger is gone and ingestion halts as a
+`LEDGER_GAP`.
+
+```sh
+gcloud logging read 'jsonPayload.msg="ledger lag"' --limit 5 --format 'value(jsonPayload.ledger_lag)'
+psql "$INTEL_DATABASE_URL" -c 'SELECT network, last_ledger, updated_at FROM ingest_checkpoint;'
+```
+
+**Why a ticket, not a page.** At the threshold there are still about three and a
+half days of history left, so there is time to act the same day. If the lag keeps
+growing, treat it as the start of a `LEDGER_GAP` incident rather than waiting for
+the page.
+
 ## UNCLASSIFIED_ALERT — An Intel alert has no rule
 <a id="unclassified-alert"></a>
 

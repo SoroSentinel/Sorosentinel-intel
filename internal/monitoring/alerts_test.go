@@ -27,6 +27,7 @@ var alertSite = regexp.MustCompile(`monitoring\.AlertFields\(monitoring\.([A-Za-
 // adding an alert without wiring a log line, or a log line without a rule, fails.
 var constNames = map[string]string{
 	monitoring.IngestHalt:         "IngestHalt",
+	monitoring.LedgerLagHigh:      "LedgerLagHigh",
 	monitoring.WriterLockLost:     "WriterLockLost",
 	monitoring.SnapshotSignFailed: "SnapshotSignFailed",
 	monitoring.SnapshotFailed:     "SnapshotFailed",

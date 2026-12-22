@@ -12,11 +12,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/entity"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/ingest/xdrcompat"
+	"github.com/SoroSentinel/Sorosentinel-intel/internal/monitoring"
 )
 
 // Network passphrases (ARCHITECTURE §0, stable since 2015).
@@ -105,6 +107,27 @@ func HaltKind(err error) string {
 	return ""
 }
 
+// LagAlertThreshold is the ledger lag above which Intel raises LEDGER_LAG_HIGH:
+// 60,480 ledgers is about 3.5 days at the ~5 s close time, half of the seven days
+// of history Stellar RPC retains. Past the full window the next ledger is gone and
+// ingestion halts on a gap, so the alert has to come while a catch-up is still
+// possible.
+const LagAlertThreshold uint32 = 60_480
+
+// lagAlertEvery spaces the alert line while behind: a catch-up commits many
+// ledgers a second, and one alert per ledger would bury the log it is read from.
+const lagAlertEvery = 100
+
+// LedgerLag is how many ledgers the checkpoint trails the source's newest one.
+// It is zero when caught up, and also if the source reports a head older than
+// the checkpoint, which a lagging node can do; a negative lag is not a thing.
+func LedgerLag(head, committed uint32) uint32 {
+	if committed >= head {
+		return 0
+	}
+	return head - committed
+}
+
 // RawLedger is one ledger as served by a Source.
 type RawLedger struct {
 	Sequence uint32
@@ -158,6 +181,9 @@ type Config struct {
 	// MaxRetries is how many consecutive retryable errors Run tolerates
 	// before giving up; default 5.
 	MaxRetries int
+	// Logger receives the ledger_lag line after each committed checkpoint, and
+	// the lag alert. Nil logs nothing.
+	Logger *slog.Logger
 }
 
 // Ingester is the single writer for one network in this process. Cross-process
@@ -171,6 +197,7 @@ type Ingester struct {
 	netOK     bool
 	prevHash  [32]byte
 	prevSeq   uint32 // 0 until a ledger is processed in this run
+	head      uint32 // newest ledger the source reported at the last Step
 	closeOnce sync.Once
 }
 
@@ -282,6 +309,7 @@ func (in *Ingester) Step(ctx context.Context) (int, error) {
 	if r.Oldest > r.Latest {
 		return 0, fmt.Errorf("%w: source range %d..%d", ErrInconsistent, r.Oldest, r.Latest)
 	}
+	in.head = r.Latest
 	if next > r.Latest {
 		return 0, nil
 	}
@@ -353,7 +381,25 @@ func (in *Ingester) process(ctx context.Context, want uint32, raw RawLedger) err
 		return fmt.Errorf("ingest: checkpoint, ledger %d: %w", want, err)
 	}
 	in.prevSeq, in.prevHash = want, l.Hash
+	in.recordLag(want)
 	return nil
+}
+
+// recordLag logs how far behind the source the checkpoint now is. It runs only
+// after the checkpoint write succeeded, so the number always describes a ledger
+// that is durably done. The line carries counts and the network, nothing read out
+// of the ledger.
+func (in *Ingester) recordLag(committed uint32) {
+	if in.cfg.Logger == nil {
+		return
+	}
+	lag := LedgerLag(in.head, committed)
+	in.cfg.Logger.Info("ledger lag", "network", string(in.cfg.Network), "ledger", committed,
+		"head_ledger", in.head, "ledger_lag", lag)
+	if lag > LagAlertThreshold && committed%lagAlertEvery == 0 {
+		in.cfg.Logger.Warn("ingest lag above threshold", append(monitoring.AlertFields(monitoring.LedgerLagHigh),
+			"network", string(in.cfg.Network), "ledger", committed, "ledger_lag", lag, "threshold", LagAlertThreshold)...)
+	}
 }
 
 // MemoryCheckpoint is an in-process Checkpoint for tests and local runs. The

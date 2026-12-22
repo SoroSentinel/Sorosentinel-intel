@@ -41,6 +41,7 @@ const (
 	SnapshotStale      = "SNAPSHOT_STALE"
 	SnapshotRejected   = "SNAPSHOT_FILE_REJECTED"
 	IngestLag          = "INGEST_LAG"
+	LedgerLagHigh      = "LEDGER_LAG_HIGH"
 	ApiErrorRate       = "API_ERROR_RATE"
 	ApiPanic           = "API_PANIC"
 	ApiStopped         = "API_STOPPED"
@@ -208,6 +209,11 @@ var Alerts = []Alert{
 		"No ledger was processed for fifteen minutes without a halt being reported: the worker is stuck, not stopped.",
 		"Check the RPC endpoint and the source ledger range before restarting the worker.",
 		Page, "intel-worker", "ledger processed", "intel_ledger_processed", "900s"),
+	event(LedgerLagHigh, LedgerLagHigh,
+		"Intel ingestion is far behind the network",
+		"The checkpoint trails the newest ledger by more than 60,480 ledgers, about half of Stellar RPC's seven-day retention. Ingestion is running, but if it keeps falling behind it will hit a gap.",
+		"Compare ledger_lag with the previous alert: if it is shrinking the worker is catching up, if not, find out why ingestion is slower than the network before the history ages out.",
+		Ticket, "intel-worker", "ingest lag above threshold", "intel_ledger_lag_high", "600s", 1),
 	{
 		ID: UnclassifiedAlert, Coarse: true,
 		Title:    "An Intel alert has no rule",

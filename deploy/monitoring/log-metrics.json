@@ -48,6 +48,14 @@
     "unit": "1"
   },
   {
+    "name": "intel_ledger_lag_high",
+    "filter": "jsonPayload.alert_id=\"LEDGER_LAG_HIGH\"",
+    "description": "intel_ledger_lag_high: The checkpoint trails the newest ledger by more than 60,480 ledgers, about half of Stellar RPC's seven-day retention. Ingestion is running, but if it keeps falling behind it will hit a gap. Severity ticket. Runbook: docs/runbooks/oncall-alerts.md#ledger-lag-high",
+    "metricKind": "DELTA",
+    "valueType": "INT64",
+    "unit": "1"
+  },
+  {
     "name": "intel_ledger_processed",
     "filter": "jsonPayload.msg=\"ledger processed\"",
     "description": "intel_ledger_processed: No ledger was processed for fifteen minutes without a halt being reported: the worker is stuck, not stopped. Severity page. Runbook: docs/runbooks/oncall-alerts.md#ingest-lag",
