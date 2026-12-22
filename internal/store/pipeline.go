@@ -46,6 +46,39 @@ func (s *Postgres) HasEvidence(ctx context.Context, q EvidenceQuery) (bool, erro
 	return ok, err
 }
 
+// EnsureEntity lazily creates the entity row for the normalized key. Concurrent
+// callers for the same key all observe the same ID: the INSERT conflicts
+// without an error and the existing row is selected.
+func (s *Postgres) EnsureEntity(ctx context.Context, network entity.Network, typ entity.Type, key string) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if network != entity.Public && network != entity.Testnet {
+		return 0, &entity.Error{Code: entity.ErrUnknownNetwork}
+	}
+	norm, err := entity.NormalizeKey(typ, key)
+	if err != nil {
+		return 0, err
+	}
+	var id int64
+	err = s.pool.QueryRow(ctx, `
+		INSERT INTO entity (network, type, key) VALUES ($1, $2, $3)
+		ON CONFLICT (network, type, key) DO NOTHING
+		RETURNING id`, string(network), string(typ), norm).Scan(&id)
+	if err == nil {
+		return id, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return 0, err
+	}
+	if err := s.pool.QueryRow(ctx, `
+		SELECT id FROM entity WHERE network = $1 AND type = $2 AND key = $3`,
+		string(network), string(typ), norm).Scan(&id); err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
 // maxAssetsPerIssuer bounds AssetsByIssuer; entities exist only for assets
 // that already have evidence, so real issuers stay far below it.
 const maxAssetsPerIssuer = 1000

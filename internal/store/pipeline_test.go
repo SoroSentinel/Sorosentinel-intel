@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync"
 	"testing"
 
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/entity"
@@ -119,6 +120,53 @@ func TestHasEvidenceAndAssetsByIssuer(t *testing.T) {
 	if _, err := f.s.AssetsByIssuer(ctx, entity.Testnet, "%"); err == nil {
 		t.Error("pattern issuer accepted")
 	}
+}
+
+func TestStoreConcurrentLazyEntityUpsert(t *testing.T) {
+	s, pool := migrated(t)
+	ctx := context.Background()
+	const workers = 16
+	run := func(name, key string, upsert bool) {
+		t.Run(name, func(t *testing.T) {
+			ids := make([]int64, workers)
+			errs := make([]error, workers)
+			start := make(chan struct{})
+			var done sync.WaitGroup
+			for i := 0; i < workers; i++ {
+				done.Add(1)
+				go func(i int) {
+					defer done.Done()
+					<-start
+					if upsert {
+						ids[i], errs[i] = s.UpsertEntity(ctx, entity.Testnet, entity.Asset, key, json.RawMessage(`{"source":"worker"}`))
+					} else {
+						ids[i], errs[i] = s.EnsureEntity(ctx, entity.Testnet, entity.Asset, key)
+					}
+				}(i)
+			}
+			close(start)
+			done.Wait()
+			for i := range ids {
+				if errs[i] != nil {
+					t.Fatalf("worker %d: %v", i, errs[i])
+				}
+				if ids[i] != ids[0] {
+					t.Fatalf("worker %d got entity %d, want %d", i, ids[i], ids[0])
+				}
+			}
+			var rows int
+			if err := pool.QueryRow(ctx, `SELECT count(*) FROM entity
+				WHERE network = $1 AND type = $2 AND key = $3`,
+				string(entity.Testnet), string(entity.Asset), key).Scan(&rows); err != nil {
+				t.Fatal(err)
+			}
+			if rows != 1 {
+				t.Fatalf("entity rows = %d, want 1", rows)
+			}
+		})
+	}
+	run("EnsureEntity", "USDC:"+issuer, false)
+	run("UpsertEntity", "EURC:"+issuer, true)
 }
 
 func TestSnapshotRecords(t *testing.T) {

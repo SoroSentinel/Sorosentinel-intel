@@ -8,7 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -22,6 +24,7 @@ import (
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/signal"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/snapshot"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/verdict"
+	"github.com/SoroSentinel/Sorosentinel-intel/migrations"
 )
 
 // Integration tests need a disposable Postgres 16 server, e.g.
@@ -144,6 +147,66 @@ func TestMigrateRefusesEditedOrUnknownMigration(t *testing.T) {
 	pool.QueryRow(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&applied) //nolint:errcheck
 	if applied != 1 {
 		t.Fatalf("failed migration must roll back; %d recorded", applied)
+	}
+}
+
+func TestMigrationsSequentialAndNonEmpty(t *testing.T) {
+	entries, err := migrations.FS.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range entries {
+		if e.IsDir() {
+			t.Fatalf("migrations directory contains subdirectory %q", e.Name())
+		}
+		names = append(names, e.Name())
+	}
+	if len(names) == 0 {
+		t.Fatal("no embedded migrations")
+	}
+	slices.Sort(names)
+	nameRe := regexp.MustCompile(`^[0-9]{4}_[a-z0-9_]+\.sql$`)
+	want := 1
+	for _, name := range names {
+		if !nameRe.MatchString(name) {
+			t.Errorf("migration %q does not match NNNN_name.sql", name)
+			continue
+		}
+		num, err := strconv.Atoi(name[:4])
+		if err != nil {
+			t.Errorf("migration %q: invalid number: %v", name, err)
+			continue
+		}
+		if num != want {
+			t.Errorf("migration %q: number %d, want %d (strictly sequential)", name, num, want)
+		}
+		want = num + 1
+		body, err := migrations.FS.ReadFile(name)
+		if err != nil {
+			t.Errorf("migration %q: %v", name, err)
+			continue
+		}
+		if strings.TrimSpace(string(body)) == "" {
+			t.Errorf("migration %q is empty", name)
+		}
+	}
+}
+
+func TestStoreRespectsContextCancellation(t *testing.T) {
+	s, pool := migrated(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	before := pool.Stat().AcquiredConns()
+	keys := []LookupKey{{Network: entity.Testnet, Type: entity.Asset, Key: "USDC:" + issuer}}
+	if _, err := s.LookupEntities(ctx, keys); !errors.Is(err, context.Canceled) {
+		t.Fatalf("LookupEntities canceled ctx: err = %v, want context.Canceled", err)
+	}
+	if _, err := s.Snapshot(ctx, entity.Testnet, 0); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Snapshot canceled ctx: err = %v, want context.Canceled", err)
+	}
+	if after := pool.Stat().AcquiredConns(); after != before {
+		t.Fatalf("canceled lookups leaked connections: acquired %d -> %d", before, after)
 	}
 }
 

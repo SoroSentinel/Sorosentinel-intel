@@ -53,6 +53,9 @@ type LookupResult struct {
 
 // LookupEntities returns one result per key, in order.
 func (s *Postgres) LookupEntities(ctx context.Context, keys []LookupKey) ([]LookupResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if len(keys) > MaxLookupKeys {
 		return nil, errors.New("store: too many lookup keys")
 	}
@@ -72,6 +75,9 @@ func (s *Postgres) LookupEntities(ctx context.Context, keys []LookupKey) ([]Look
 	out := make([]LookupResult, len(keys))
 	if len(keys) == 0 {
 		return out, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	rows, err := s.pool.Query(ctx, `
@@ -121,6 +127,9 @@ func (s *Postgres) LookupEntities(ctx context.Context, keys []LookupKey) ([]Look
 	if len(verdictIDs) == 0 {
 		return out, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	// Only evidence the verdict was decided on, from the verdict's own entity.
 	rows, err = s.pool.Query(ctx, `
@@ -164,6 +173,9 @@ func (s *Postgres) LookupEntities(ctx context.Context, keys []LookupKey) ([]Look
 // Snapshot returns the recorded snapshot row for network and version, or the
 // highest recorded version when version is 0. ErrNotFound when there is none.
 func (s *Postgres) Snapshot(ctx context.Context, network entity.Network, version uint64) (SnapshotRecord, error) {
+	if err := ctx.Err(); err != nil {
+		return SnapshotRecord{}, err
+	}
 	if err := checkNetwork(network); err != nil {
 		return SnapshotRecord{}, err
 	}

@@ -1,10 +1,13 @@
 package entity
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/stellar/go-stellar-sdk/strkey"
 
 	"github.com/SoroSentinel/Sorosentinel-intel/schemas"
 )
@@ -53,6 +56,202 @@ func TestCanonicalKeyVectors(t *testing.T) {
 			}
 			if h := SnapshotHash(got); h != c.Hash128 {
 				t.Errorf("hash = %s, want %s", h, c.Hash128)
+			}
+		})
+	}
+}
+
+func TestCanonicalKeyVectorsCoverAllEntityTypes(t *testing.T) {
+	raw, err := schemas.FS.ReadFile("vectors/canonical_keys.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v keyVectors
+	if err := json.Unmarshal(raw, &v); err != nil {
+		t.Fatal(err)
+	}
+	positive := map[Type]bool{}
+	negative := 0
+	for _, c := range v.Cases {
+		typ := Type(c.Input.Type)
+		if c.Error == "" {
+			positive[typ] = true
+		} else {
+			negative++
+		}
+	}
+	for _, typ := range []Type{Account, Asset, Contract, WasmHash, Domain} {
+		if !positive[typ] {
+			t.Errorf("no positive vector for %s", typ)
+		}
+	}
+	if negative == 0 {
+		t.Error("no negative vectors executed")
+	}
+}
+
+func TestCanonicalKeyEdgeCasesForAllEntityTypes(t *testing.T) {
+	const (
+		account  = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"
+		contract = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+		issuer   = account
+	)
+	muxed := muxedAccount(t, account, 42)
+	cases := []struct {
+		name    string
+		network Network
+		typ     Type
+		key     string
+		want    string
+		wantErr ErrorCode
+	}{
+		{name: "account valid", network: Public, typ: Account, key: account, want: "public|account|" + account},
+		{name: "account muxed is rejected", network: Public, typ: Account, key: muxed, wantErr: ErrMuxedNotNormalized},
+		{name: "account secret seed is rejected", network: Public, typ: Account, key: "S" + account[1:], wantErr: ErrInvalidKey},
+		{name: "account with bad base32 character", network: Public, typ: Account, key: account[:55] + "0", wantErr: ErrInvalidKey},
+		{name: "asset native", network: Testnet, typ: Asset, key: "native", want: "testnet|asset|native"},
+		{name: "asset code case preserved", network: Public, typ: Asset, key: "usdc:" + issuer, want: "public|asset|usdc:" + issuer},
+		{name: "asset missing issuer", network: Public, typ: Asset, key: "USDC", wantErr: ErrInvalidKey},
+		{name: "asset empty code", network: Public, typ: Asset, key: ":" + issuer, wantErr: ErrInvalidKey},
+		{name: "asset code too long", network: Public, typ: Asset, key: "ABCDEFGHIJKLM:" + issuer, wantErr: ErrInvalidKey},
+		{name: "asset code punctuation", network: Public, typ: Asset, key: "US-D:" + issuer, wantErr: ErrInvalidKey},
+		{name: "asset muxed issuer", network: Public, typ: Asset, key: "USDC:" + muxed, wantErr: ErrMuxedNotNormalized},
+		{name: "asset malformed issuer", network: Public, typ: Asset, key: "USDC:" + issuer[:55] + "0", wantErr: ErrInvalidKey},
+		{name: "contract valid", network: Public, typ: Contract, key: contract, want: "public|contract|" + contract},
+		{name: "contract wrong prefix", network: Public, typ: Contract, key: "G" + contract[1:], wantErr: ErrInvalidKey},
+		{name: "contract lowercase rejected", network: Public, typ: Contract, key: strings.ToLower(contract), wantErr: ErrInvalidKey},
+		{name: "wasm hash uppercase lowercased", network: Public, typ: WasmHash, key: strings.Repeat("AB", 32), want: "public|wasm_hash|" + strings.Repeat("ab", 32)},
+		{name: "wasm hash non-hex", network: Public, typ: WasmHash, key: strings.Repeat("zz", 32), wantErr: ErrInvalidKey},
+		{name: "wasm hash too short", network: Public, typ: WasmHash, key: strings.Repeat("a", 63), wantErr: ErrInvalidKey},
+		{name: "wasm hash too long", network: Public, typ: WasmHash, key: strings.Repeat("a", 65), wantErr: ErrInvalidKey},
+		{name: "domain lowercased and trailing dot removed", network: Public, typ: Domain, key: "Example.COM.", want: "public|domain|example.com"},
+		{name: "domain leading dot", network: Public, typ: Domain, key: ".example.com", wantErr: ErrInvalidKey},
+		{name: "domain double trailing dot", network: Public, typ: Domain, key: "example.com..", wantErr: ErrInvalidKey},
+		{name: "domain leading hyphen label", network: Public, typ: Domain, key: "-example.com", wantErr: ErrInvalidKey},
+		{name: "domain trailing hyphen label", network: Public, typ: Domain, key: "example-.com", wantErr: ErrInvalidKey},
+		{name: "domain underscore", network: Public, typ: Domain, key: "bad_label.com", wantErr: ErrInvalidKey},
+		{name: "domain single label", network: Public, typ: Domain, key: "localhost", wantErr: ErrInvalidKey},
+		{name: "domain label longer than 63", network: Public, typ: Domain, key: strings.Repeat("a", 64) + ".com", wantErr: ErrInvalidKey},
+		{name: "domain total longer than 253", network: Public, typ: Domain, key: strings.Repeat(strings.Repeat("a", 63)+".", 4) + "com", wantErr: ErrInvalidKey},
+		{name: "domain non-ascii", network: Public, typ: Domain, key: "ex\u0430mple.com", wantErr: ErrNonASCII},
+		{name: "domain bidi control", network: Public, typ: Domain, key: "example\u202e.com", wantErr: ErrNonASCII},
+		{name: "unknown network", network: "futurenet", typ: Account, key: account, wantErr: ErrUnknownNetwork},
+		{name: "unknown type", network: Public, typ: "liquidity_pool", key: account, wantErr: ErrUnknownType},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := Canonical(tc.network, tc.typ, tc.key)
+			if tc.wantErr != "" {
+				var e *Error
+				if !errors.As(err, &e) || e.Code != tc.wantErr {
+					t.Fatalf("Canonical(%v, %v, %q) = %q, err %v; want %q", tc.network, tc.typ, tc.key, got, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Canonical(%v, %v, %q): unexpected error %v", tc.network, tc.typ, tc.key, err)
+			}
+			if got != tc.want {
+				t.Fatalf("Canonical(%v, %v, %q) = %q, want %q", tc.network, tc.typ, tc.key, got, tc.want)
+			}
+		})
+	}
+}
+
+func muxedAccount(t *testing.T, account string, id uint64) string {
+	t.Helper()
+	var m strkey.MuxedAccount
+	if err := m.SetAccountID(account); err != nil {
+		t.Fatal(err)
+	}
+	m.SetID(id)
+	addr, err := m.Address()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return addr
+}
+
+func TestNormalizeAccountInput(t *testing.T) {
+	const account = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"
+	muxed := muxedAccount(t, account, 7)
+	if got, err := NormalizeAccountInput(account); err != nil || got != account {
+		t.Fatalf("NormalizeAccountInput(G) = %q, %v", got, err)
+	}
+	if got, err := NormalizeAccountInput(muxed); err != nil || got != account {
+		t.Fatalf("NormalizeAccountInput(M) = %q, %v; want %q", got, err, account)
+	}
+	corruptMuxed := muxed[:len(muxed)-1] + string(flipBase32(muxed[len(muxed)-1]))
+	seed := strkey.MustEncode(strkey.VersionByteSeed, bytes.Repeat([]byte{1}, 32))
+	for name, key := range map[string]string{
+		"empty":              "",
+		"oversized":          strings.Repeat("A", maxKeyLen+1),
+		"corrupt G checksum": account[:len(account)-1] + "A",
+		"corrupt M checksum": corruptMuxed,
+		"secret seed":        seed,
+		"contract":           "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
+		"lowercase":          strings.ToLower(account),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got, err := NormalizeAccountInput(key); err == nil {
+				t.Fatalf("NormalizeAccountInput(%q) = %q, want error", key, got)
+			} else {
+				var e *Error
+				if !errors.As(err, &e) || e.Code != ErrInvalidKey {
+					t.Fatalf("error = %v, want %q", err, ErrInvalidKey)
+				}
+			}
+		})
+	}
+}
+
+func flipBase32(b byte) byte {
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+	i := strings.IndexByte(alphabet, b)
+	if i < 0 {
+		return 'A'
+	}
+	return alphabet[(i+1)%len(alphabet)]
+}
+
+func TestNormalizeAssetInput(t *testing.T) {
+	const (
+		account = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"
+		other   = "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+	)
+	muxed := muxedAccount(t, other, 99)
+	cases := []struct {
+		name    string
+		raw     string
+		want    string
+		wantErr bool
+	}{
+		{name: "native", raw: "native", want: "native"},
+		{name: "credit asset", raw: "USDC:" + account, want: "USDC:" + account},
+		{name: "muxed issuer normalized", raw: "USDC:" + muxed, want: "USDC:" + other},
+		{name: "empty", raw: "", wantErr: true},
+		{name: "missing colon", raw: "USDC", wantErr: true},
+		{name: "empty code", raw: ":" + account, wantErr: true},
+		{name: "code too long", raw: "ABCDEFGHIJKLM:" + account, wantErr: true},
+		{name: "code punctuation", raw: "US-D:" + account, wantErr: true},
+		{name: "bad issuer", raw: "USDC:" + strings.ToLower(account), wantErr: true},
+		{name: "oversized", raw: strings.Repeat("A", maxKeyLen+1), wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := NormalizeAssetInput(tc.raw)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("NormalizeAssetInput(%q) = %q, want error", tc.raw, got)
+				}
+				var e *Error
+				if !errors.As(err, &e) || e.Code != ErrInvalidKey {
+					t.Fatalf("error = %v, want %q", err, ErrInvalidKey)
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Fatalf("NormalizeAssetInput(%q) = %q, %v; want %q", tc.raw, got, err, tc.want)
 			}
 		})
 	}
