@@ -500,7 +500,7 @@ func (l *linter) currencies(ctx context.Context, doc tomldoc.Doc, c chain) {
 		if key != "" {
 			if first, dup := seen[key]; dup {
 				add(check{ID: checkCurrencyDup, Result: resultFinding,
-					Facts: map[string]string{"first_index": strconv.Itoa(first)}})
+					Facts: map[string]string{"reason": "duplicate", "first_index": strconv.Itoa(first)}})
 			} else {
 				seen[key] = i
 				add(check{ID: checkCurrencyDup, Result: resultOK})
@@ -568,12 +568,12 @@ func (l *linter) homeDomain(ctx context.Context, c chain, rep *currencyReport, i
 }
 
 func (l *linter) lookalike() {
-	if len(l.in.Reference) == 0 {
-		l.notChecked(checkLookalike, reasonNoReference)
-		return
-	}
 	if l.in.Domain == "" {
 		l.notChecked(checkLookalike, reasonNoDomain)
+		return
+	}
+	if len(l.in.Reference) == 0 {
+		l.notChecked(checkLookalike, reasonNoReference)
 		return
 	}
 	match, ref := lookalike(l.in.Domain, l.in.Reference)
