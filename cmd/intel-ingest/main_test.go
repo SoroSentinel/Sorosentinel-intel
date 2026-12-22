@@ -12,6 +12,7 @@ import (
 
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/entity"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/ingest"
+	"github.com/SoroSentinel/Sorosentinel-intel/internal/ingest/source/rpc"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/ingest/xdrcompat"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/ingest/xdrcompat/xdrtest"
 )
@@ -101,6 +102,42 @@ func TestRequiredFlags(t *testing.T) {
 		var stderr bytes.Buffer
 		if code := run(t.Context(), args, &stderr, nil, nil, nil); code != 2 || !strings.Contains(stderr.String(), "Usage of intel-ingest") {
 			t.Fatalf("%v: exit %d: %s", args, code, stderr.String())
+		}
+	}
+}
+
+// Invariant 10: Intel has no Horizon dependency. A Horizon URL must stop the
+// command at start-up with a message that says what to use instead, rather than
+// failing later on a response it cannot parse.
+func TestIngestRejectsHorizonURL(t *testing.T) {
+	newSource := func(url string) (ingest.Source, error) { return rpc.New(rpc.Config{URL: url}) }
+	for _, u := range []string{
+		"https://horizon.stellar.org",
+		"https://horizon-testnet.stellar.org/",
+		"https://HORIZON.STELLAR.ORG/some/path",
+		"https://horizon.stellar.org:443",
+	} {
+		var stderr bytes.Buffer
+		code := run(t.Context(), []string{"-network", "public", "-rpc-url", u, "-start-ledger", "1"},
+			&stderr, ingest.NewMemoryCheckpoint(), nil, newSource)
+		if code != 2 {
+			t.Errorf("%s: exit %d, want 2", u, code)
+		}
+		for _, want := range []string{"Horizon", "Stellar RPC"} {
+			if !strings.Contains(stderr.String(), want) {
+				t.Errorf("%s: message does not mention %q: %s", u, want, stderr.String())
+			}
+		}
+	}
+
+	// Standard RPC endpoints are accepted; the client does not dial in New.
+	for _, u := range []string{
+		"https://soroban-testnet.stellar.org",
+		"https://mainnet.sorobanrpc.com",
+		"https://rpc.example/horizon.stellar.org.html",
+	} {
+		if _, err := newSource(u); err != nil {
+			t.Errorf("%s: %v", u, err)
 		}
 	}
 }
