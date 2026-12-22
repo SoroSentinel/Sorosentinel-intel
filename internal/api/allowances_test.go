@@ -3,12 +3,18 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"math"
+	"math/big"
 	"net/http"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/stellar/go-stellar-sdk/xdr"
+
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/entity"
+	"github.com/SoroSentinel/Sorosentinel-intel/internal/ingest/xdrcompat"
+	"github.com/SoroSentinel/Sorosentinel-intel/internal/ingest/xdrcompat/xdrtest"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/store"
 )
 
@@ -163,5 +169,55 @@ func TestAllowancesMethodNotAllowed(t *testing.T) {
 	rec := do(t, newServer(t, &fakeStore{}, "", nil), "POST", allowancesPath(gKey(9), ""), "", nil)
 	if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != http.MethodGet {
 		t.Fatalf("status %d allow %q", rec.Code, rec.Header().Get("Allow"))
+	}
+}
+
+// i128::MAX is what an "unlimited" approval looks like on Soroban. It does not fit
+// an int64 or a float64, so every hop has to carry it as an exact decimal string.
+const i128Max = "170141183460469231731687303715884105727"
+
+func TestAllowanceInt128MaxRoundTrip(t *testing.T) {
+	owner := gKey(9)
+
+	// Ingestion: an approve event for i128::MAX decodes to the exact decimal, and
+	// the same value one bit negative is not projected at all.
+	l := xdrtest.Ledger{Seq: 100, Prev: xdrtest.Hash(99), Events: [][]xdr.ContractEvent{{
+		xdrtest.Approve{Token: 5, Owner: xdrtest.AccountAddress(9), Spender: xdrtest.AccountAddress(3),
+			Amount: xdrtest.I128(math.MaxInt64, math.MaxUint64), Expiration: xdrtest.U32(500)}.Event(),
+		xdrtest.Approve{Token: 5, Owner: xdrtest.AccountAddress(9), Spender: xdrtest.AccountAddress(4),
+			Amount: xdrtest.I128(-1, math.MaxUint64), Expiration: xdrtest.U32(500)}.Event(),
+	}}}
+	decoded, err := xdrcompat.Decode(l.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(decoded.Facts.Approvals) != 1 || decoded.Facts.Approvals[0].Amount != i128Max {
+		t.Fatalf("approvals = %+v; want one with amount %s and the negative one dropped", decoded.Facts.Approvals, i128Max)
+	}
+
+	// Store and API: the projected row, held as a string, is served unchanged.
+	st := &fakeStore{allowance: map[string]store.AllowancePage{"public|" + owner: {
+		LatestLedger: 130, HasLatest: true, CoveredFrom: 100, CoveredTo: 120, HasCoverage: true,
+		Entries: []store.AllowanceEntry{
+			{Token: cKey(5), Spender: gKey(3), Amount: decoded.Facts.Approvals[0].Amount, ExpirationLedger: 500, LastEventLedger: 100},
+		},
+	}}}
+	rec := do(t, newServer(t, st, "", nil), "GET", allowancesPath(owner, ""), "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	if !strings.Contains(rec.Body.String(), `"amount":"`+i128Max+`"`) {
+		t.Errorf("the amount must be an exact JSON string: %s", rec.Body)
+	}
+	got := decode[AllowancesResponse](t, rec)
+	if len(got.Allowances) != 1 || got.Allowances[0].Amount != i128Max {
+		t.Fatalf("allowances = %+v", got.Allowances)
+	}
+	// Reading it back as a big integer proves nothing was rounded on the way.
+	if n, ok := new(big.Int).SetString(got.Allowances[0].Amount, 10); !ok || n.Cmp(new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 127), big.NewInt(1))) != 0 {
+		t.Errorf("amount %q is not 2^127-1", got.Allowances[0].Amount)
+	}
+	if got.Allowances[0].Expired {
+		t.Error("an allowance of i128::MAX that expires after covered_to must not be listed as expired")
 	}
 }
