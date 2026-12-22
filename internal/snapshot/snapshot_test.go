@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -144,5 +145,89 @@ func TestBuildRejectsBadInput(t *testing.T) {
 	empty, err := Build(good, signer)
 	if err != nil || len(empty.Entries) != 0 {
 		t.Fatalf("empty snapshot: %+v, %v", empty, err)
+	}
+}
+
+// A snapshot is a public file, so it must carry only 128-bit hashes. This builds
+// one from an account, an asset, a contract, a wasm hash and a domain, then
+// searches the marshaled bytes for each plaintext key, for every part of it a
+// reader could recognize, and for anything shaped like an identifier.
+func TestSnapshotContainsNoPlaintextEntities(t *testing.T) {
+	_, key := loadVector(t)
+	signer, err := NewEd25519Signer("test-key-1", key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const (
+		account  = "GBQHXYDEJD6NEIUQ5NYDBVNTRCACJXMLO32JUQHBGO524NMVYOMIN5CP"
+		issuer   = "GDJKSVEXOASOLE2NXQ5GPLPDQ2TQ4PXFSKJP7XCTCPA72QWVFGHP3DNR"
+		contract = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"
+		wasm     = "3d49aa43e2b04e1007a78f6bf7aeb2b7ac1b5c608b85a3a221bed6d7d8cafd34"
+		domain   = "login.lookalike-example.org"
+	)
+	in := Input{
+		Network: entity.Public, Version: 7, GeneratedAt: time.Unix(1_700_000_000, 0), RulesetVersion: "2026.10.1",
+		Entities: []Entity{
+			{entity.Account, account},
+			{entity.Asset, "USDC:" + issuer},
+			{entity.Contract, contract},
+			{entity.WasmHash, wasm},
+			{entity.Domain, domain},
+		},
+	}
+	s, err := Build(in, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Entries) != len(in.Entities) {
+		t.Fatalf("built %d entries for %d entities", len(s.Entries), len(in.Entities))
+	}
+
+	compact, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	indented, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := Payload(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	needles := []string{
+		account, issuer, contract, wasm, domain,
+		"USDC", "lookalike-example", "login.", ".org",
+		account[:12], issuer[:12], contract[:12], wasm[:12],
+	}
+	for _, out := range []struct {
+		name string
+		b    []byte
+	}{{"compact JSON", compact}, {"indented JSON", indented}, {"signed payload", payload}} {
+		text := strings.ToLower(string(out.b))
+		for _, n := range needles {
+			if strings.Contains(text, strings.ToLower(n)) {
+				t.Errorf("%s contains %q", out.name, n)
+			}
+		}
+	}
+
+	// Anything shaped like an account, a contract or a hostname is a leak, whatever
+	// the fixture above happened to use.
+	for _, shape := range []*regexp.Regexp{
+		regexp.MustCompile(`[GC][A-Z2-7]{55}`),
+		regexp.MustCompile(`[A-Za-z0-9-]+\.[A-Za-z]{2,}`),
+	} {
+		if m := shape.Find(compact); m != nil {
+			t.Errorf("JSON contains %q, which looks like a plaintext identifier", m)
+		}
+	}
+
+	// What it does hold is exactly the hashes of the canonical keys.
+	for i, e := range s.Entries {
+		if !entryRe.MatchString(e) {
+			t.Errorf("entry %d = %q, want 32 lowercase hex characters", i, e)
+		}
 	}
 }

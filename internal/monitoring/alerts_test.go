@@ -566,3 +566,39 @@ func TestDetectorMetricsCountersAndBoundedLabels(t *testing.T) {
 		}
 	}
 }
+
+// TestMonitoringConfigsInSync renders both artifacts in memory, exactly as
+// cmd/gen-alerts does, and compares them byte for byte with the committed files.
+// Nobody can edit the JSON without the table, or the table without the JSON.
+// deploy/monitoring also holds nothing the generator does not write, so a file
+// left behind after a rename cannot be applied by mistake.
+func TestMonitoringConfigsInSync(t *testing.T) {
+	root := filepath.Join("..", "..", "deploy", "monitoring")
+	generated := map[string]func() ([]byte, error){
+		"alert-policies.json": monitoring.RenderAlertPolicies,
+		"log-metrics.json":    monitoring.RenderLogMetrics,
+	}
+	for name, render := range generated {
+		want, err := render()
+		if err != nil {
+			t.Fatalf("%s: render: %v", name, err)
+		}
+		got, err := os.ReadFile(filepath.Join(root, name))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Errorf("deploy/monitoring/%s is out of sync with internal/monitoring (%d bytes committed, %d generated); "+
+				"run `go run ./cmd/gen-alerts` (or `make gen-alerts`) and commit both together", name, len(got), len(want))
+		}
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if _, ok := generated[e.Name()]; !ok {
+			t.Errorf("deploy/monitoring/%s is not written by cmd/gen-alerts; remove it or teach the generator about it", e.Name())
+		}
+	}
+}

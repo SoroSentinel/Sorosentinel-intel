@@ -4,6 +4,7 @@ All notable changes to this repository. Versions follow [Semantic Versioning](ht
 
 ## [Unreleased]
 
+- Tests: the committed `deploy/monitoring` files must match the generator byte for byte (`TestMonitoringConfigsInSync`, #228); a snapshot holds no plaintext account, asset, contract or domain (#229); snapshot files are replaced atomically, now through `snapshot.WriteFileAtomic` (moved from `internal/pipeline`, behavior unchanged apart from skipping the directory sync on Windows), with a concurrent-reader test (#230); and the demo tools refuse any network but testnet (#231).
 - Read API errors use one envelope, `{"error":{"code","message","request_id"}}`, on every handler, with each code's fixed message in one catalog and every code documented as `ErrorCode` in `intel.v1.yaml`. Every response carries an `X-Request-Id` header that matches the error's `request_id` and the request's log line. **Breaking for clients that read `error` as a string;** the codes themselves are unchanged (#262).
 - `scripts/sync-docs.sh --check` prints a diff summary for every drifted copy (lines to add and remove and the start of the diff) and a final count, and is covered by tests that prove it writes nothing (#256).
 - `go test ./deploy/` validates `deploy/docker-compose.yml`: env-var placeholders for every credential, required variables fail closed, no secret-shaped value, testnet only, loopback-only port, pinned images; `docs/runbooks/local-demo.md` documents every variable (#263).
