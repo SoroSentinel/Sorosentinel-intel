@@ -5,8 +5,11 @@
 // Public output is an allowlist: response types mirror the JSON Schemas field
 // for field, internal verdict levels are mapped by signal.ToPublic, and text
 // comes only from the wording renderer (fail closed: facts without prose).
-// Errors are a machine-readable code and never echo request input. Logs carry
-// the route pattern, status and timing, never paths, bodies or addresses.
+// Errors use one envelope, {"error":{"code","message","request_id"}}: a
+// machine-readable code from errorCatalog, that code's fixed message (which
+// never echoes request input), and the request ID also sent as X-Request-Id
+// and logged. Logs carry the route pattern, status and timing, never paths,
+// bodies or addresses.
 // Rate limiting is the gateway's job (v1 cut list).
 package api
 
@@ -115,6 +118,10 @@ func New(cfg Config) (*Server, error) {
 	}
 	// Methods are checked in the handlers so 404 and 405 are JSON too.
 	s.mux.HandleFunc("/v1/entities/{type}/{id}", s.only(http.MethodGet, s.getEntity))
+	// An empty trailing id segment ("/v1/entities/account/") is a malformed id,
+	// not a missing route: route it to the same handler so it returns 400
+	// (invalid_key) rather than 404.
+	s.mux.HandleFunc("/v1/entities/{type}/{$}", s.only(http.MethodGet, s.getEntity))
 	s.mux.HandleFunc("/v1/entities:batchGet", s.only(http.MethodPost, s.batchGet))
 	s.mux.HandleFunc("/v1/allowances/{account}", s.only(http.MethodGet, s.getAllowances))
 	s.mux.HandleFunc("/v1/snapshots/latest", s.only(http.MethodGet, s.getLatestSnapshot))
@@ -125,9 +132,10 @@ func New(cfg Config) (*Server, error) {
 	return s, nil
 }
 
-// Handler returns the API with its middleware.
+// Handler returns the API with its middleware. withRequestID is outermost so
+// every response, a recovered panic's included, carries the same ID as its log line.
 func (s *Server) Handler() http.Handler {
-	return s.recoverer(s.logRequests(securityHeaders(s.cors(s.withRateLimit(s.withTimeout(s.mux))))))
+	return withRequestID(s.recoverer(s.logRequests(securityHeaders(s.cors(s.withRateLimit(s.withTimeout(s.mux)))))))
 }
 
 // cors adds headers only for origins in the configured allowlist. Preflight
@@ -181,7 +189,9 @@ func HTTPServer(addr string, h http.Handler, log *slog.Logger) *http.Server {
 	}
 }
 
-// Error codes. They are the whole error body: {"error": "<code>"}.
+// Error codes. Every error response is
+// {"error":{"code":"<code>","message":"<fixed message>","request_id":"<id>"}}.
+// The codes are documented in schemas/openapi/intel.v1.yaml (ErrorCode).
 const (
 	codeNotFound         = "not_found"
 	codeMethodNotAllowed = "method_not_allowed"
@@ -196,18 +206,69 @@ const (
 	codeUnavailable      = "unavailable"
 )
 
-type errorBody struct {
-	Error string `json:"error"`
+// errorCatalog is every code the API returns and its message. A message is
+// fixed per code: it describes what was wrong with the request (or that the
+// server failed), never an entity, and never echoes request input. The entity
+// codes are entity.ErrorCode values, shared with the other repos.
+var errorCatalog = map[string]string{
+	codeNotFound:                         "No resource exists at this path.",
+	codeMethodNotAllowed:                 "This path does not accept the request method; see the Allow header.",
+	codeInvalidQuery:                     "The query string is malformed or repeats a parameter.",
+	codeInvalidVersion:                   "The snapshot version must be a positive integer.",
+	codeInvalidBody:                      "The request body is not a valid batchGet request.",
+	codeBodyTooLarge:                     "The request body exceeds the size limit.",
+	codeUnsupportedMedia:                 "The request body must be application/json.",
+	codeTooManyEntities:                  "The batch exceeds the maximum number of entities.",
+	codeRateLimited:                      "Too many requests; retry after the Retry-After interval.",
+	codeInternal:                         "The server could not complete the request.",
+	codeUnavailable:                      "The request timed out; retry later.",
+	string(entity.ErrUnknownNetwork):     "The network must be public or testnet.",
+	string(entity.ErrUnknownType):        "The entity type is not supported.",
+	string(entity.ErrInvalidKey):         "The entity key is not a valid canonical key for its type.",
+	string(entity.ErrMuxedNotNormalized): "Muxed accounts must be sent as their underlying G account.",
+	string(entity.ErrNonASCII):           "The entity key contains non-ASCII characters.",
 }
 
+type errorBody struct {
+	Error errorDetail `json:"error"`
+}
+
+type errorDetail struct {
+	Code      string `json:"code"`
+	Message   string `json:"message"`
+	RequestID string `json:"request_id"`
+}
+
+// requestIDHeader carries the request's ID on every response.
+const requestIDHeader = "X-Request-Id"
+
+// withRequestID assigns each request a fresh ID. A client-sent ID is ignored:
+// it would be untrusted text in logs and responses.
+func withRequestID(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(requestIDHeader, newRequestID())
+		next.ServeHTTP(w, r)
+	})
+}
+
+// writeError writes the error envelope. A code missing from errorCatalog is a
+// programming error; it is reported as internal rather than sent without a message.
 func writeError(w http.ResponseWriter, status int, code string) {
-	writeJSON(w, status, errorBody{Error: code})
+	message, ok := errorCatalog[code]
+	if !ok {
+		status, code, message = http.StatusInternalServerError, codeInternal, errorCatalog[codeInternal]
+	}
+	writeJSON(w, status, errorBody{Error: errorDetail{
+		Code: code, Message: message, RequestID: w.Header().Get(requestIDHeader),
+	}})
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	body, err := json.Marshal(v)
 	if err != nil {
-		status, body = http.StatusInternalServerError, []byte(`{"error":"`+codeInternal+`"}`)
+		// The envelope's strings are fixed or hex, so this fallback is valid JSON.
+		status, body = http.StatusInternalServerError, []byte(`{"error":{"code":"`+codeInternal+
+			`","message":"`+errorCatalog[codeInternal]+`","request_id":"`+w.Header().Get(requestIDHeader)+`"}}`)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -288,7 +349,7 @@ func (s *Server) logRequests(next http.Handler) http.Handler {
 		sw := &statusWriter{ResponseWriter: w}
 		var pattern string
 		defer func() {
-			s.cfg.Log.Info("request", "request_id", newRequestID(), "method", r.Method, "route", pattern,
+			s.cfg.Log.Info("request", "request_id", w.Header().Get(requestIDHeader), "method", r.Method, "route", pattern,
 				"status", sw.status, "bytes", sw.bytes, "duration_ms", time.Since(start).Milliseconds())
 		}()
 		_, pattern = s.mux.Handler(r)
