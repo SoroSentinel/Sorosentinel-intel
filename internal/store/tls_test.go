@@ -83,6 +83,10 @@ func TestValidateDatabaseURL(t *testing.T) {
 
 		// Remote hosts with TLS enforcement accepted
 		{"remote host with sslmode=require (no certificate check)", "postgres://user:pass@10.0.0.5:5432/intel?sslmode=require", true},
+		{"remote host in the query overrides a local URL host", "postgres://user:pass@localhost:5432/intel?host=sql.example.com&sslmode=disable", true},
+		{"remote host in the query without sslmode", "postgres://user:pass@localhost:5432/intel?host=sql.example.com", true},
+		{"remote host in the query with verified TLS", "postgres://user:pass@localhost:5432/intel?host=sql.example.com&sslmode=verify-full", false},
+		{"one remote host among local ones", "postgres://user:pass@localhost:5432,sql.example.com:5432/intel?sslmode=disable", true},
 		{"remote DSN with sslmode=require", "host=sql.example.com sslmode=require", true},
 		{"Cloud SQL Unix socket in the URL", "postgres://intel:pass@/intel?host=/cloudsql/proj:europe-west1:intel", false},
 		{"Unix socket DSN", "host=/var/run/postgresql user=intel dbname=intel", false},
@@ -262,4 +266,15 @@ func TestValidateDatabaseURLErrorMessages(t *testing.T) {
 			}
 		}
 	}
+}
+
+// A connection string that names no host connects to PGHOST, so that host is
+// the one the TLS rule has to judge.
+func TestValidateDatabaseURLUsesPGHOST(t *testing.T) {
+	t.Setenv("PGHOST", "sql.example.com")
+	runValidateCases(t, []validateCase{
+		{"DSN without host", "user=intel dbname=intel sslmode=disable", true},
+		{"URL without host", "postgres:///intel?sslmode=disable", true},
+		{"DSN without host, verified TLS", "user=intel dbname=intel sslmode=verify-full", false},
+	})
 }
