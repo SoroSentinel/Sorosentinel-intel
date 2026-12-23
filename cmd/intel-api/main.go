@@ -3,7 +3,7 @@
 // snapshots cmd/intel-worker publishes.
 //
 // It only reads. Configuration: flags, plus INTEL_DATABASE_URL (never
-// logged). TLS, API keys and rate limits are the gateway's job in v1. Logs
+// logged). TLS and API keys are the gateway's job in v1; rate limits are applied here. Logs
 // are JSON and carry route patterns, status codes and timings only: no
 // paths, bodies or addresses.
 package main

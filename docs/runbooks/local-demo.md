@@ -14,12 +14,13 @@ at startup; production keys live in KMS.
 
 ## 0. Before you start: Protocol 30
 
-Intel pins `github.com/stellar/go-stellar-sdk` v0.7.3. The testnet Protocol 30
-upgrade is on **2026-11-03**. From that ledger on, `intel-worker` halts by
-design (`xdrcompat: unsupported protocol version`, `"alert":true`) and the demo
-fails at step 4 with "intel-worker stopped". The demo works again once Intel's
-XDR pin is bumped following ARCHITECTURE §12. Do not work around it by raising
-`xdrcompat.MaxProtocol`.
+Testnet runs Protocol 30. Intel supports it since the bump to
+`github.com/stellar/go-stellar-sdk` v0.8.0 (`xdrcompat.MaxProtocol` 30). On an
+older checkout `intel-worker` halts by design (`xdrcompat: unsupported protocol
+version`, `"alert":true`) and the demo fails at step 4 with "intel-worker
+stopped"; update the checkout. The same will happen at the next protocol
+upgrade until the XDR pin is bumped following ARCHITECTURE §12. Do not work
+around it by raising `xdrcompat.MaxProtocol`.
 
 ## 1. Prerequisites
 

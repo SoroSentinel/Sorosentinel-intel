@@ -7,12 +7,17 @@ page is about the Go XDR pin.
 Related: intel #37 (the Protocol 30 bump), `phase1-exit-test.md` §0,
 `local-demo.md` §0.
 
+> **Status (2026-12-23):** the Protocol 30 bump is done. Intel pins
+> `go-stellar-sdk` v0.8.0 with `xdrcompat.MaxProtocol` 30, and both testnet and
+> mainnet report protocol version 30. The dates and versions below are kept as
+> the worked example for the next upgrade.
+
 ## 0. The dates, and why testnet is expected to halt
 
 | Fact | Value | Source |
 |---|---|---|
-| Intel's current pin | `go-stellar-sdk` v0.7.3, published 2026-08-20 | `go.mod` |
-| `xdrcompat.MaxProtocol` | 29 | `internal/ingest/xdrcompat/xdrcompat.go` |
+| Intel's pin before the bump | `go-stellar-sdk` v0.7.3, published 2026-08-20 | `go.mod` |
+| `xdrcompat.MaxProtocol` before the bump | 29 | `internal/ingest/xdrcompat/xdrcompat.go` |
 | v0.8.0 published | 2026-10-20T21:30:21Z | `proxy.golang.org/.../@v/v0.8.0.info` |
 | v0.8.0 eligible under the 14-day rule | **2026-11-03T21:30Z** | AGENTS.md §6 |
 | Protocol 30 testnet upgrade | 2026-11-03 | ARCHITECTURE §12 |

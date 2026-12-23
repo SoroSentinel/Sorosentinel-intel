@@ -200,8 +200,8 @@ coverage claim for that window is what is in question.
 **What happened.** The pinned XDR definitions could not decode a ledger
 completely and exactly, the ledger's protocol is above `MaxProtocol`, or a
 decoded value breaks a ledger rule the package relies on. This is the alert that
-fires on protocol-upgrade day: testnet activates Protocol 30 on 2026-11-03 and
-Intel's pin is `go-stellar-sdk` v0.7.3 (Protocol 28 XDR, `MaxProtocol` 29).
+fires on protocol-upgrade day: Intel's pin is `go-stellar-sdk` v0.8.0 with
+`MaxProtocol` 30, so the first Protocol 31 ledger will trigger it.
 
 **First move.** Read the protocol version from the line, then follow
 `protocol-upgrade.md`. If the date is the scheduled activation of a known

@@ -8,14 +8,10 @@ accounts. Nothing here touches mainnet or a production key.
 
 ## 0. Before you start: Protocol 30
 
-Intel pins `github.com/stellar/go-stellar-sdk` v0.7.3 (Protocol 28 XDR, checked
-against live Protocol 29 ledgers). The testnet Protocol 30 upgrade vote is
-**2026-11-03**. From that ledger on, `intel-worker` **halts by design** with
-`xdrcompat: unsupported protocol version` and an `"alert":true` log line.
-
-- Run this test **before 2026-11-03**, or
-- after the XDR bump to v0.8.0 (allowed from 2026-11-03 under the 14-day
-  dependency rule) has landed, following ARCHITECTURE §12.
+Testnet runs Protocol 30, which Intel supports since the bump to
+`github.com/stellar/go-stellar-sdk` v0.8.0. On an older checkout `intel-worker`
+**halts by design** with `xdrcompat: unsupported protocol version` and an
+`"alert":true` log line, so run this test from a current one.
 
 Do not work around a halt by raising `xdrcompat.MaxProtocol`.
 
