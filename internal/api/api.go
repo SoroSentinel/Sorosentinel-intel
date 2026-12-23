@@ -23,6 +23,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/netip"
+	"runtime"
 	"strings"
 	"time"
 
@@ -136,7 +137,7 @@ func New(cfg Config) (*Server, error) {
 // Handler returns the API with its middleware. withRequestID is outermost so
 // every response, a recovered panic's included, carries the same ID as its log line.
 func (s *Server) Handler() http.Handler {
-	return withRequestID(s.recoverer(s.logRequests(securityHeaders(s.cors(s.withRateLimit(s.withTimeout(s.mux)))))))
+	return withRequestID(s.logRequests(s.recoverer(securityHeaders(s.cors(s.withRateLimit(s.withTimeout(s.mux)))))))
 }
 
 // cors adds headers only for origins in the configured allowlist. Preflight
@@ -366,12 +367,30 @@ func (s *Server) recoverer(next http.Handler) http.Handler {
 					panic(v)
 				}
 				// The panic value may hold request data; it is not logged.
-				s.cfg.Log.Error("handler panic", monitoring.AlertFields(monitoring.ApiPanic)...)
+				s.cfg.Log.With("request_id", w.Header().Get(requestIDHeader), "stack", panicStack()).
+					Error("handler panic", monitoring.AlertFields(monitoring.ApiPanic)...)
 				writeError(w, http.StatusInternalServerError, codeInternal)
 			}
 		}()
 		next.ServeHTTP(w, r)
 	})
+}
+
+// panicStack records function names only. Raw stack dumps can contain
+// argument values and absolute paths.
+func panicStack() string {
+	var pcs [32]uintptr
+	n := runtime.Callers(2, pcs[:])
+	frames := runtime.CallersFrames(pcs[:n])
+	var stack strings.Builder
+	for {
+		frame, more := frames.Next()
+		stack.WriteString(frame.Function)
+		if !more {
+			return stack.String()
+		}
+		stack.WriteByte('\n')
+	}
 }
 
 func newRequestID() string {

@@ -90,8 +90,15 @@ func (s *Server) batchGet(w http.ResponseWriter, r *http.Request) {
 	dec.DisallowUnknownFields()
 	var req batchRequest
 	err := dec.Decode(&req)
-	if err == nil && dec.Decode(&struct{}{}) != io.EOF {
-		err = errors.New("trailing data")
+	if err == nil {
+		// Preserve a limit error even when only trailing whitespace exceeds the cap.
+		switch trailing := dec.Decode(&struct{}{}); trailing {
+		case io.EOF:
+		case nil:
+			err = errors.New("trailing data")
+		default:
+			err = trailing
+		}
 	}
 	if err != nil {
 		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {

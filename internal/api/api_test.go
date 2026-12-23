@@ -1440,3 +1440,67 @@ func equalSets(list []string, catalog map[string]string) bool {
 	}
 	return true
 }
+
+func TestAPIMaxBodySizeCap(t *testing.T) {
+	h := newServer(t, &fakeStore{}, "", nil)
+	const path = "/v1/entities:batchGet"
+	valid := batchBody(t, Entity{"public", "account", gKey(5)})
+	atLimit := append(valid, bytes.Repeat([]byte(" "), MaxBodyBytes-len(valid))...)
+	if rec := do(t, h, http.MethodPost, path, "application/json", atLimit); rec.Code != http.StatusOK {
+		t.Fatalf("batch at limit: %d %s", rec.Code, rec.Body)
+	}
+	for _, prefix := range []string{"", string(valid)} {
+		body := strings.NewReader(prefix + strings.Repeat(" ", 2*MaxBodyBytes))
+		req := httptest.NewRequest(http.MethodPost, path, body)
+		req.ContentLength = -1 // Streaming requests cannot rely on a declared length.
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusRequestEntityTooLarge || !strings.Contains(rec.Body.String(), codeBodyTooLarge) {
+			t.Errorf("prefix %q: got %d %s", prefix, rec.Code, rec.Body)
+		}
+		// MaxBytesReader probes one extra byte to distinguish overflow from EOF.
+		if read := int(body.Size()) - body.Len(); read > MaxBodyBytes+1 {
+			t.Errorf("read %d bytes beyond the limit of %d", read-MaxBodyBytes, MaxBodyBytes)
+		}
+	}
+}
+
+func TestAPIPanicRecovery(t *testing.T) {
+	var logs bytes.Buffer
+	s, err := New(Config{Store: panicStore{&fakeStore{}}, Renderer: mustRenderer(t),
+		SnapshotDir: t.TempDir(), Log: slogTo(&logs)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := do(t, s.Handler(), "GET", entityPath("account", gKey(5), "public"), "", nil)
+	id := rec.Header().Get(requestIDHeader)
+	want, err := json.Marshal(errorBody{Error: errorDetail{
+		Code: codeInternal, Message: errorCatalog[codeInternal], RequestID: id,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusInternalServerError || id == "" ||
+		!strings.HasPrefix(rec.Header().Get("Content-Type"), "application/json") ||
+		!bytes.Equal(bytes.TrimSpace(rec.Body.Bytes()), want) {
+		t.Fatalf("unexpected panic response: %d %s", rec.Code, rec.Body)
+	}
+	if strings.Contains(logs.String(), "secret-panic-value") {
+		t.Fatal("panic value leaked to logs")
+	}
+	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+		var entry struct {
+			Msg       string
+			RequestID string `json:"request_id"`
+			Stack     string
+		}
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatal(err)
+		}
+		if entry.Msg == "handler panic" && entry.RequestID == id && strings.Contains(entry.Stack, "panicStore.LookupEntities") {
+			return
+		}
+	}
+	t.Fatal("missing correlated internal panic stack")
+}
