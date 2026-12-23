@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/entity"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/store"
+	"github.com/SoroSentinel/Sorosentinel-intel/schemas"
 )
 
 func allowancesPath(account, query string) string {
@@ -119,6 +122,43 @@ func TestAllowancesMuxedOwnerNormalized(t *testing.T) {
 	}
 }
 
+func TestAllowancesMuxedAndInvalidAccount(t *testing.T) {
+	owner := gKey(9)
+	page := store.AllowancePage{
+		LatestLedger: 130, HasLatest: true,
+		CoveredFrom: 100, CoveredTo: 120, HasCoverage: true,
+		Entries: []store.AllowanceEntry{
+			{Token: cKey(5), Spender: gKey(2), Amount: "42", ExpirationLedger: 0, LastEventLedger: 110},
+		},
+	}
+	st := &fakeStore{allowance: map[string]store.AllowancePage{"public|" + owner: page}}
+
+	// A valid M... input returns the same allowances as its underlying G...
+	recM := do(t, newServer(t, st, "", nil), "GET", allowancesPath(mKey(t, owner, 42), "network=public"), "", nil)
+	recG := do(t, newServer(t, st, "", nil), "GET", allowancesPath(owner, "network=public"), "", nil)
+	if recM.Code != http.StatusOK || recG.Code != http.StatusOK {
+		t.Fatalf("status %d / %d: %s %s", recM.Code, recG.Code, recM.Body, recG.Body)
+	}
+	rawM := recM.Body.String() // capture before decode drains the buffer
+	muxed := decode[AllowancesResponse](t, recM)
+	direct := decode[AllowancesResponse](t, recG)
+	if muxed.Account != owner {
+		t.Errorf("account = %q, want the G... account %q", muxed.Account, owner)
+	}
+	if !reflect.DeepEqual(muxed.Allowances, direct.Allowances) {
+		t.Errorf("muxed allowances %+v differ from G... allowances %+v", muxed.Allowances, direct.Allowances)
+	}
+
+	// A malformed account is rejected with the structured 400 envelope.
+	rec := do(t, newServer(t, &fakeStore{}, "", nil), "GET", allowancesPath("GNOTAKEY", ""), "", nil)
+	if rec.Code != http.StatusBadRequest || errorCode(t, rec) != string(entity.ErrInvalidKey) {
+		t.Fatalf("invalid: status %d body %s", rec.Code, rec.Body)
+	}
+
+	// The successful response conforms to schemas/jsonschema/Allowances.json.
+	loadSchemas(t).check(t, "allowances (muxed)", "Allowances", []byte(rawM))
+}
+
 func TestAllowancesBadInput(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -156,6 +196,76 @@ func TestAllowancesStoreFailureIsNotClean(t *testing.T) {
 	rec := do(t, newServer(t, st, "", nil), "GET", allowancesPath(gKey(9), ""), "", nil)
 	if rec.Code != http.StatusServiceUnavailable || errorCode(t, rec) != codeUnavailable {
 		t.Fatalf("status %d body %s", rec.Code, rec.Body)
+	}
+}
+
+func TestAllowancesAmountsAreExactStrings(t *testing.T) {
+	owner := gKey(9)
+	amounts := []string{"1", "42", "18446744073709551616", "999999999999999999999999999999999999999"}
+	var entries []store.AllowanceEntry
+	for i, amount := range amounts {
+		entries = append(entries, store.AllowanceEntry{
+			Token: cKey(byte(i + 1)), Spender: gKey(byte(i + 1)), Amount: amount, LastEventLedger: 100,
+		})
+	}
+	st := &fakeStore{allowance: map[string]store.AllowancePage{"public|" + owner: {
+		LatestLedger: 110, HasLatest: true, CoveredFrom: 100, CoveredTo: 105, HasCoverage: true, Entries: entries,
+	}}}
+	rec := do(t, newServer(t, st, "", nil), "GET", allowancesPath(owner, ""), "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	loadSchemas(t).check(t, "allowances", "Allowances", rec.Body.Bytes())
+
+	var body struct {
+		Allowances []map[string]json.RawMessage `json:"allowances"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body.Allowances) != len(amounts) {
+		t.Fatalf("allowances = %d, want %d", len(body.Allowances), len(amounts))
+	}
+	amountRE := regexp.MustCompile(`^[0-9]+$`)
+	for i, a := range body.Allowances {
+		raw := a["amount"]
+		if len(raw) == 0 || raw[0] != '"' {
+			t.Errorf("amount %d = %s, want a JSON string", i, raw)
+			continue
+		}
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			t.Errorf("amount %d = %s: %v", i, raw, err)
+			continue
+		}
+		if !amountRE.MatchString(s) {
+			t.Errorf("amount %d = %q, want ^[0-9]+$", i, s)
+		}
+	}
+
+	rawSchema, err := schemas.FS.ReadFile("jsonschema/Allowances.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var schema map[string]any
+	if err := json.Unmarshal(rawSchema, &schema); err != nil {
+		t.Fatal(err)
+	}
+	amountSchema := schema["properties"].(map[string]any)["allowances"].(map[string]any)["items"].(map[string]any)["properties"].(map[string]any)["amount"].(map[string]any)
+	if amountSchema["type"] != "string" {
+		t.Errorf("schema amount type = %v, want string", amountSchema["type"])
+	}
+	not, ok := amountSchema["not"].(map[string]any)
+	if !ok || not["type"] != "number" {
+		t.Errorf("schema amount must explicitly forbid numeric types: %v", amountSchema)
+	}
+	var doc any
+	if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	doc.(map[string]any)["allowances"].([]any)[0].(map[string]any)["amount"] = 42.0
+	if errs := loadSchemas(t).validate("Allowances", doc); len(errs) == 0 {
+		t.Error("schema accepted a numeric amount")
 	}
 }
 
