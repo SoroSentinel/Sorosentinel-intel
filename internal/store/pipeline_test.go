@@ -177,6 +177,44 @@ func TestStoreConcurrentLazyEntityUpsert(t *testing.T) {
 	}
 }
 
+func TestStoreConcurrentEnsureEntity(t *testing.T) {
+	s, pool := migrated(t)
+	ctx := context.Background()
+	const workers = 16
+	key := "EURC:" + issuer
+	ids := make([]int64, workers)
+	errs := make([]error, workers)
+	start := make(chan struct{})
+	var done sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		done.Add(1)
+		go func(i int) {
+			defer done.Done()
+			<-start
+			ids[i], errs[i] = s.EnsureEntity(ctx, entity.Testnet, entity.Asset, key)
+		}(i)
+	}
+	close(start)
+	done.Wait()
+	for i := range ids {
+		if errs[i] != nil {
+			t.Fatalf("worker %d: %v", i, errs[i])
+		}
+		if ids[i] != ids[0] {
+			t.Fatalf("worker %d got entity %d, want %d", i, ids[i], ids[0])
+		}
+	}
+	var rows int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM entity
+		WHERE network = $1 AND type = $2 AND key = $3`,
+		string(entity.Testnet), string(entity.Asset), key).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 1 {
+		t.Fatalf("entity rows = %d, want 1", rows)
+	}
+}
+
 func TestSnapshotRecords(t *testing.T) {
 	s, _ := migrated(t)
 	ctx := context.Background()
