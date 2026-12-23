@@ -569,8 +569,6 @@ func decodePunycode(encoded string) ([]rune, error) {
 		base        = 36
 		tMin        = 1
 		tMax        = 26
-		skew        = 38
-		damp        = 700
 		initialBias = 72
 		initialN    = 128
 	)

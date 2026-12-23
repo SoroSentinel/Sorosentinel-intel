@@ -19,9 +19,9 @@ import (
 )
 
 // MaxProtocol is the highest ledger protocol version this build accepts.
-// The pinned go-stellar-sdk v0.7.3 carries Protocol 28 XDR; on 2026-10-28 it
-// decoded 50 live testnet Protocol 29 ledgers and re-encoded them byte for
-// byte. Protocol 30 needs v0.8.0+ and the ARCHITECTURE §12 runbook.
+// It goes with the pinned go-stellar-sdk (v0.8.0, needed for Protocol 30).
+// Raise it only together with that pin, following ARCHITECTURE §12 and
+// docs/runbooks/protocol-upgrade.md.
 const MaxProtocol = 30
 
 // ErrUnknownXDR means the ledger could not be decoded completely and exactly

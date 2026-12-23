@@ -74,6 +74,11 @@ func main() {
 	runID := newRunID()
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil)).With("run_id", runID, "network", *network)
 
+	// Checked before the conversions below, which would silently wrap.
+	if *start > 1<<32-1 || *page > 1<<32-1 {
+		log.Error("intel-worker: -start-ledger and -page-size must fit in 32 bits")
+		os.Exit(2)
+	}
 	cfg := config{
 		network: entity.Network(*network), rpcURL: *rpcURL, startLedger: uint32(*start), pageSize: uint32(*page),
 		poll: *poll, reference: *reference, snapshotDir: *snapDir, snapshotInterval: *snapEvery,

@@ -10,7 +10,8 @@
 // never echoes request input), and the request ID also sent as X-Request-Id
 // and logged. Logs carry the route pattern, status and timing, never paths,
 // bodies or addresses.
-// Rate limiting is the gateway's job (v1 cut list).
+// Each client is rate limited here (ratelimit.go); TLS and API keys are the
+// gateway's job.
 package api
 
 import (

@@ -27,24 +27,17 @@ func ValidateDatabaseURL(rawURL string) error {
 		return errors.New("database configuration is invalid")
 	}
 
-	host, sslmode, err := parseHostAndSSLMode(rawURL)
+	sslmode, err := parseSSLMode(rawURL)
 	if err != nil {
 		return err
 	}
 
-	if host == "" {
-		host = cfg.ConnConfig.Host
+	// Judge the hosts pgx will really dial. A ?host= parameter or PGHOST can
+	// differ from the host part of the URL, so the raw string is not enough.
+	allLocal := isLocalOrComposeHost(cfg.ConnConfig.Host)
+	for _, f := range cfg.ConnConfig.Fallbacks {
+		allLocal = allLocal && isLocalOrComposeHost(f.Host)
 	}
-
-	hosts := strings.Split(host, ",")
-	allLocal := true
-	for _, h := range hosts {
-		if !isLocalOrComposeHost(h) {
-			allLocal = false
-			break
-		}
-	}
-
 	if allLocal {
 		return nil
 	}
@@ -75,34 +68,23 @@ func isLocalOrComposeHost(host string) bool {
 	}
 }
 
-func parseHostAndSSLMode(rawURL string) (string, string, error) {
+// parseSSLMode returns the sslmode written in the connection string itself, or
+// "" when it has none.
+func parseSSLMode(rawURL string) (string, error) {
 	if strings.HasPrefix(rawURL, "postgres://") || strings.HasPrefix(rawURL, "postgresql://") {
 		u, err := url.Parse(rawURL)
 		if err != nil {
-			return "", "", errors.New("invalid database URL")
+			return "", errors.New("invalid database URL")
 		}
-		host := u.Hostname()
-		sslmode := strings.ToLower(strings.TrimSpace(u.Query().Get("sslmode")))
-		return host, sslmode, nil
+		return strings.ToLower(strings.TrimSpace(u.Query().Get("sslmode"))), nil
 	}
 
-	fields := strings.Fields(rawURL)
-	var host, sslmode string
-	for _, f := range fields {
+	var sslmode string
+	for _, f := range strings.Fields(rawURL) {
 		k, v, ok := strings.Cut(f, "=")
-		if !ok {
-			continue
-		}
-		k = strings.ToLower(strings.TrimSpace(k))
-		v = strings.Trim(strings.TrimSpace(v), `"'`)
-		if k == "host" {
-			host = v
-		} else if k == "sslmode" {
-			sslmode = strings.ToLower(v)
+		if ok && strings.EqualFold(strings.TrimSpace(k), "sslmode") {
+			sslmode = strings.ToLower(strings.Trim(strings.TrimSpace(v), `"'`))
 		}
 	}
-	if host == "" {
-		host = "localhost"
-	}
-	return host, sslmode, nil
+	return sslmode, nil
 }

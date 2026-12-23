@@ -4,6 +4,10 @@ All notable changes to this repository. Versions follow [Semantic Versioning](ht
 
 ## [Unreleased]
 
+- Fixed: `ValidateDatabaseURL` judged the host written in the URL, but the driver connects to a `?host=` parameter or `PGHOST` when one is set, so a remote database could pass as local and be used without verified TLS. It now checks every host the driver will dial.
+- Fixed: `intel-worker` refuses a `-start-ledger` or `-page-size` over 32 bits instead of silently wrapping it.
+- The `stellar.toml` fetcher also refuses the local-use NAT64 range `64:ff9b:1::/48`.
+- Runbooks and code comments describe the current XDR pin (v0.8.0, Protocol 30) and say that the read API does its own rate limiting.
 - Tests: the committed `deploy/monitoring` files must match the generator byte for byte (`TestMonitoringConfigsInSync`, #228); a snapshot holds no plaintext account, asset, contract or domain (#229); snapshot files are replaced atomically, now through `snapshot.WriteFileAtomic` (moved from `internal/pipeline`, behavior unchanged apart from skipping the directory sync on Windows), with a concurrent-reader test (#230); and the demo tools refuse any network but testnet (#231).
 - Docker build context: `.dockerignore` now drops `.env*` and `*.pem` files at any depth, not only at the repo root; `deploy/docker` tests check every image runs as a non-root `USER`, pins its base images by digest and copies no secrets (#235).
 - Monitoring: `SNAPSHOT_AGE_HALF_MAX_AGE` pages when no snapshot has been published for half of the Guard clients' max age (1800 s at the 3600 s default), with its runbook section and regenerated `deploy/monitoring/` files (BUILD_PLAN_SOLID S1, #233).
