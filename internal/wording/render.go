@@ -100,14 +100,14 @@ func (r *Renderer) Render(req Request) (Statement, error) {
 		return Statement{}, &Error{Code: ErrTemplateNotFound, Detail: req.TemplateID}
 	}
 	if t.Status != StatusApproved {
-		return Statement{}, &Error{Code: ErrNotApproved, Detail: "template " + t.ID + " is " + string(t.Status)}
+		return Statement{}, &Error{Code: ErrNotApproved, Detail: "template " + t.ID + " is not approved (status: " + string(t.Status) + ")"}
 	}
 	if p := r.reg.lintTemplate(t); len(p) > 0 {
 		return Statement{}, &Error{Code: ErrInvalidTemplate, Detail: strings.Join(p, "; ")}
 	}
 	a := r.reg.attributions[t.Attribution]
 	if a.Status != StatusApproved {
-		return Statement{}, &Error{Code: ErrNotApproved, Detail: "attribution " + a.ID + " is " + string(a.Status)}
+		return Statement{}, &Error{Code: ErrNotApproved, Detail: "attribution " + a.ID + " is not approved (status: " + string(a.Status) + ")"}
 	}
 	if p := r.reg.lintAttribution(a); len(p) > 0 {
 		return Statement{}, &Error{Code: ErrInvalidTemplate, Detail: strings.Join(p, "; ")}

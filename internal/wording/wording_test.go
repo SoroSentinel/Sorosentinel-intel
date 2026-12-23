@@ -433,3 +433,282 @@ func TestRendererNoHTMLOrLinkInjection(t *testing.T) {
 		t.Errorf("rendered statement failed blocklist lint: %v", blocked)
 	}
 }
+
+const approvedAttributionText = "Method: {method}, ruleset {ruleset_version}. Observed {as_of}. " +
+	"This is an indicator, not a determination of intent or wrongdoing. " +
+	"Methodology: {methodology_url}. Request a review: {review_url}."
+
+// Issue #239: only counsel_approved templates may render publicly.
+func TestRegistryRejectsUnapprovedTemplates(t *testing.T) {
+	attr := Attribution{ID: "a_v1", Status: StatusApproved, Text: approvedAttributionText}
+	tmpl := Template{
+		ID:           "test.asset.v1",
+		SignalLevels: []signal.Public{signal.Caution},
+		Text:         "Asset {asset} observed {as_of}.",
+		Slots:        map[string]SlotType{"asset": SlotAssetKey},
+		Attribution:  "a_v1",
+	}
+	asset, err := NewValue(SlotAssetKey, "USDC:GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := Request{
+		TemplateID: "test.asset.v1", Level: signal.Caution,
+		AsOf: time.Date(2026, 10, 26, 14, 2, 0, 0, time.UTC), Method: "D-TEST", RulesetVersion: "2026.10.1",
+		Slots: map[string]Value{"asset": asset},
+	}
+	render := func(status Status) (Statement, error) {
+		tmpl.Status = status
+		reg, err := NewRegistry([]Template{tmpl}, []Attribution{attr}, Blocklist{Terms: []string{"scam"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rnd, err := NewRenderer(reg, testConfig())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rnd.Render(req)
+	}
+
+	for _, status := range []Status{StatusDraft, StatusRetired, Status("rejected")} {
+		t.Run(string(status), func(t *testing.T) {
+			stmt, err := render(status)
+			var we *Error
+			if !errors.As(err, &we) || we.Code != ErrNotApproved {
+				t.Fatalf("status %q: want not_approved, got %v", status, err)
+			}
+			if !strings.Contains(we.Detail, "not approved") || !strings.Contains(we.Detail, tmpl.ID) {
+				t.Fatalf("error must state template is not approved: %q", we.Detail)
+			}
+			if stmt.Text != "" || stmt.Attribution != "" {
+				t.Fatalf("prose returned on failure: %+v", stmt)
+			}
+		})
+	}
+
+	stmt, err := render(StatusApproved)
+	if err != nil {
+		t.Fatalf("approved template failed: %v", err)
+	}
+	if stmt.Text == "" || strings.Contains(stmt.Text, "{") {
+		t.Fatalf("unexpected rendered text %q", stmt.Text)
+	}
+}
+
+// Issue #238: control and bidi characters never reach rendered slots, and URLs
+// or markdown links cannot be injected.
+func TestSlotSanitizerControlAndBidi(t *testing.T) {
+	var bad []string
+	bad = append(bad, "\x00", "\x1b", "\t", "\r", "\n", "\x7f")
+	for r := rune(0x00); r <= 0x1f; r++ {
+		bad = append(bad, string(r))
+	}
+	for r := rune(0x80); r <= 0x9f; r++ {
+		bad = append(bad, string(r))
+	}
+	bad = append(bad,
+		"\u061c", "\u200e", "\u200f",
+		"\u202a", "\u202b", "\u202c", "\u202d", "\u202e",
+		"\u2066", "\u2067", "\u2068", "\u2069",
+	)
+	for _, raw := range bad {
+		for _, injected := range []string{"exam" + raw + "ple.com", "example.com" + raw} {
+			if _, err := NewValue(SlotDomain, injected); err == nil {
+				t.Errorf("domain accepted control/bidi input %q", injected)
+			}
+		}
+		if _, err := NewValue(SlotAssetKey, "US"+raw+"DC:GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"); err == nil {
+			t.Errorf("asset key accepted control/bidi input %q", raw)
+		}
+	}
+
+	for _, raw := range []string{
+		"https://evil.invalid", "http://evil.invalid/path",
+		"[click](https://evil.invalid)", "<https://evil.invalid>",
+		"[x](evil.invalid)", "javascript:alert(1)", "evil.invalid/path",
+	} {
+		if _, err := NewValue(SlotDomain, raw); err == nil {
+			t.Errorf("domain accepted link-like input %q", raw)
+		}
+		if _, err := NewValue(SlotAssetKey, raw); err == nil {
+			t.Errorf("asset key accepted link-like input %q", raw)
+		}
+	}
+
+	// A clean value passes and keeps its plain form (no scheme or markup added).
+	v, err := NewValue(SlotDomain, "Example.COM")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.Type() != SlotDomain || v.display != "example.com" || strings.ContainsAny(v.display, ":/[]<>") {
+		t.Fatalf("unexpected sanitized domain %q", v.display)
+	}
+}
+
+// Issue #237: blocklist matching ignores case, punctuation and word endings.
+func TestBlocklistEvasionVariants(t *testing.T) {
+	reg, err := LoadEmbedded()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hits := []string{
+		"SCAM", "ScAm", "Malicious", "MALICIOUS", "scammer's", "scammers'",
+		"fraud!", "\"fake\"", "'stolen'", "hacked", "rug-pull", "rug  pull",
+		"RUG_PULL", "Designed  to", "tries-to", "PONZI!", "HACKER.",
+		"Theft,", "illegal?", "criminal's", "Fraudulent.",
+	}
+	for _, s := range hits {
+		if len(reg.BlockedTerms("This is "+s+" end")) == 0 {
+			t.Errorf("%q not blocked", s)
+		}
+	}
+	misses := []string{
+		"scampi", "hackathon", "fakery", "designer", "unsafe-ish",
+		"a designer tried", "trustworthy",
+	}
+	for _, s := range misses {
+		if got := reg.BlockedTerms("This is " + s + " end"); len(got) > 0 {
+			t.Errorf("%q falsely blocked: %v", s, got)
+		}
+	}
+}
+
+func sampleSlotRaw(typ SlotType) string {
+	switch typ {
+	case SlotTimestamp:
+		return "2026-10-26T14:02:00Z"
+	case SlotAccount:
+		return "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"
+	case SlotAssetKey:
+		return "USDC:GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+	case SlotContract:
+		return "C" + strings.Repeat("A", 55)
+	case SlotWasmHash:
+		return strings.Repeat("a", 64)
+	case SlotDomain:
+		return "example.com"
+	case SlotLedger:
+		return "12345"
+	case SlotSignerKey:
+		return "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"
+	case SlotWeight:
+		return "1"
+	}
+	return ""
+}
+
+// Issue #236: every shipped template fails closed when a required slot is
+// missing or empty. No prose and no raw {slot} strings may leak.
+func TestRendererFailsClosedOnMissingSlots(t *testing.T) {
+	reg, err := LoadEmbedded()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bl Blocklist
+	if err := decodeFile(root.FS, "blocklist.yaml", &bl); err != nil {
+		t.Fatal(err)
+	}
+	var tmpls []Template
+	var attrs []Attribution
+	for _, id := range sortedKeys(reg.templates) {
+		tmpl := reg.templates[id]
+		tmpl.Status = StatusApproved
+		tmpls = append(tmpls, tmpl)
+	}
+	for _, id := range sortedKeys(reg.attributions) {
+		a := reg.attributions[id]
+		a.Status = StatusApproved
+		attrs = append(attrs, a)
+	}
+	if len(tmpls) == 0 {
+		t.Fatal("no templates loaded")
+	}
+	approved, err := NewRegistry(tmpls, attrs, bl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := approved.Lint(); len(p) > 0 {
+		t.Fatalf("approved test registry lints dirty: %v", p)
+	}
+	rnd, err := NewRenderer(approved, testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	asOf := time.Date(2026, 10, 26, 14, 2, 0, 0, time.UTC)
+
+	for _, tmpl := range tmpls {
+		base := Request{
+			TemplateID: tmpl.ID, AsOf: asOf, Method: "D-TEST", RulesetVersion: "2026.10.1",
+			Slots: map[string]Value{},
+		}
+		if len(tmpl.SignalLevels) > 0 {
+			base.Level = tmpl.SignalLevels[0]
+		} else {
+			base.Severity = tmpl.Severities[0]
+		}
+		for name, typ := range tmpl.Slots {
+			v, err := NewValue(typ, sampleSlotRaw(typ))
+			if err != nil {
+				t.Fatalf("%s: sample value for %s (%s): %v", tmpl.ID, name, typ, err)
+			}
+			base.Slots[name] = v
+		}
+		if stmt, err := rnd.Render(base); err != nil {
+			t.Fatalf("%s: sanity render failed: %v", tmpl.ID, err)
+		} else if strings.Contains(stmt.Text, "{") || strings.Contains(stmt.Attribution, "{") {
+			t.Fatalf("%s: rendered text contains placeholder: %q / %q", tmpl.ID, stmt.Text, stmt.Attribution)
+		}
+		if len(tmpl.Slots) == 0 {
+			continue
+		}
+		for _, name := range sortedKeys(tmpl.Slots) {
+			t.Run(tmpl.ID+"/missing/"+name, func(t *testing.T) {
+				req := base
+				req.Slots = map[string]Value{}
+				for k, v := range base.Slots {
+					if k != name {
+						req.Slots[k] = v
+					}
+				}
+				assertFailsClosed(t, rnd, req, name, true)
+			})
+			t.Run(tmpl.ID+"/empty/"+name, func(t *testing.T) {
+				req := base
+				req.Slots = map[string]Value{}
+				for k, v := range base.Slots {
+					req.Slots[k] = v
+				}
+				req.Slots[name] = Value{}
+				assertFailsClosed(t, rnd, req, name, false)
+				if _, err := NewValue(tmpl.Slots[name], ""); err == nil {
+					t.Errorf("empty raw value accepted for %s", name)
+				}
+			})
+		}
+	}
+}
+
+func assertFailsClosed(t *testing.T, rnd *Renderer, req Request, slot string, mustBeAbsent bool) {
+	t.Helper()
+	stmt, err := rnd.Render(req)
+	if err == nil {
+		t.Fatalf("rendered despite bad slot %q: %q", slot, stmt.Text)
+	}
+	if stmt.Text != "" || stmt.Attribution != "" {
+		t.Fatalf("prose returned on failure: %+v", stmt)
+	}
+	for k, v := range stmt.Facts {
+		if strings.Contains(v, "{") || strings.Contains(v, "}") {
+			t.Fatalf("fact %q has raw placeholder: %q", k, v)
+		}
+	}
+	facts := Facts(req)
+	for k, v := range facts {
+		if strings.Contains(v, "{") || strings.Contains(v, "}") {
+			t.Fatalf("fallback fact %q has raw placeholder: %q", k, v)
+		}
+	}
+	if v, ok := facts[slot]; mustBeAbsent && ok {
+		t.Fatalf("fact %q present although slot was omitted: %q", slot, v)
+	}
+}
