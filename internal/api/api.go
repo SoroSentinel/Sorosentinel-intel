@@ -23,6 +23,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/netip"
+	"runtime"
 	"strings"
 	"time"
 
@@ -55,6 +56,8 @@ const (
 )
 
 type Config struct {
+	// Ping checks database connectivity. Without it readiness fails closed.
+	Ping        func(context.Context) error
 	Store       Store
 	Renderer    *wording.Renderer
 	SnapshotDir string // where cmd/intel-worker writes the signed snapshot files
@@ -118,6 +121,10 @@ func New(cfg Config) (*Server, error) {
 		s.limiter = newIPRateLimiter(rate, burst, s.cfg.Now)
 	}
 	// Methods are checked in the handlers so 404 and 405 are JSON too.
+	s.mux.HandleFunc("/healthz", s.only(http.MethodGet, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	s.mux.HandleFunc("/readyz", s.only(http.MethodGet, s.ready))
 	s.mux.HandleFunc("/v1/entities/{type}/{id}", s.only(http.MethodGet, s.getEntity))
 	// An empty trailing id segment ("/v1/entities/account/") is a malformed id,
 	// not a missing route: route it to the same handler so it returns 400
@@ -133,10 +140,32 @@ func New(cfg Config) (*Server, error) {
 	return s, nil
 }
 
+// A deployment may publish only one network. Use the same snapshot checks
+// and cache as the read endpoint so readiness reflects what can be served.
+func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if s.cfg.Ping != nil && s.cfg.Ping(ctx) == nil {
+		for _, network := range []entity.Network{entity.Public, entity.Testnet} {
+			rec, err := s.cfg.Store.Snapshot(ctx, network, 0)
+			if errors.Is(err, store.ErrNotFound) {
+				continue
+			}
+			if err != nil || rec.Network != network {
+				break
+			}
+			if _, err := s.snapshotFile(rec); err == nil {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+		}
+	}
+	writeError(w, http.StatusServiceUnavailable, codeUnavailable)
+}
+
 // Handler returns the API with its middleware. withRequestID is outermost so
 // every response, a recovered panic's included, carries the same ID as its log line.
 func (s *Server) Handler() http.Handler {
-	return withRequestID(s.recoverer(s.logRequests(securityHeaders(s.cors(s.withRateLimit(s.withTimeout(s.mux)))))))
+	return withRequestID(s.logRequests(s.recoverer(securityHeaders(s.cors(s.withRateLimit(s.withTimeout(s.mux)))))))
 }
 
 // cors adds headers only for origins in the configured allowlist. Preflight
@@ -243,12 +272,26 @@ type errorDetail struct {
 // requestIDHeader carries the request's ID on every response.
 const requestIDHeader = "X-Request-Id"
 
-// withRequestID assigns each request a fresh ID. A client-sent ID is ignored:
-// it would be untrusted text in logs and responses.
+type requestIDKey struct{}
+
+// RequestID returns the validated correlation ID, or "" outside the middleware.
+func RequestID(ctx context.Context) string {
+	id, _ := ctx.Value(requestIDKey{}).(string)
+	return id
+}
+
+// Accept only the single, lowercase hexadecimal ID defined by the v1 schema.
 func withRequestID(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set(requestIDHeader, newRequestID())
-		next.ServeHTTP(w, r)
+		ids := r.Header.Values(requestIDHeader)
+		var id string
+		if len(ids) == 1 && len(ids[0]) == 16 && strings.Trim(ids[0], "0123456789abcdef") == "" {
+			id = ids[0]
+		} else {
+			id = newRequestID()
+		}
+		w.Header().Set(requestIDHeader, id)
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), requestIDKey{}, id)))
 	})
 }
 
@@ -366,12 +409,30 @@ func (s *Server) recoverer(next http.Handler) http.Handler {
 					panic(v)
 				}
 				// The panic value may hold request data; it is not logged.
-				s.cfg.Log.Error("handler panic", monitoring.AlertFields(monitoring.ApiPanic)...)
+				s.cfg.Log.With("request_id", w.Header().Get(requestIDHeader), "stack", panicStack()).
+					Error("handler panic", monitoring.AlertFields(monitoring.ApiPanic)...)
 				writeError(w, http.StatusInternalServerError, codeInternal)
 			}
 		}()
 		next.ServeHTTP(w, r)
 	})
+}
+
+// panicStack records function names only. Raw stack dumps can contain
+// argument values and absolute paths.
+func panicStack() string {
+	var pcs [32]uintptr
+	n := runtime.Callers(2, pcs[:])
+	frames := runtime.CallersFrames(pcs[:n])
+	var stack strings.Builder
+	for {
+		frame, more := frames.Next()
+		stack.WriteString(frame.Function)
+		if !more {
+			return stack.String()
+		}
+		stack.WriteByte('\n')
+	}
 }
 
 func newRequestID() string {

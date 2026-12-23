@@ -210,7 +210,9 @@ curl -s "$INTEL_API/v1/entities/account/GNOTAKEY?network=testnet"
 }
 ```
 
-The `request_id` differs on every request. The full list of codes is the `ErrorCode` enum in the
+Send a single `X-Request-Id` of 16 lowercase hexadecimal characters to correlate
+a request with its response and server logs. Missing, repeated or malformed
+values get a fresh ID. The full list of codes is the `ErrorCode` enum in the
 OpenAPI document. The ones an integrator sees most:
 
 | HTTP | `code` | Meaning |

@@ -115,7 +115,7 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 	}
 
 	srv, err := api.New(api.Config{
-		Store: store.New(pool), Renderer: rnd, SnapshotDir: cfg.snapshotDir,
+		Ping: pool.Ping, Store: store.New(pool), Renderer: rnd, SnapshotDir: cfg.snapshotDir,
 		Log: log, RequestTimeout: cfg.requestTimeout, MaxSnapshotBytes: cfg.maxSnapshotBytes,
 		RateLimit: cfg.rateLimit, BurstLimit: cfg.burstLimit, TrustedProxies: trusted,
 	})
