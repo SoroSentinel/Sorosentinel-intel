@@ -15,7 +15,10 @@ import (
 type ErrorCode string
 
 const (
-	ErrUnknownTemplate  ErrorCode = "unknown_template"
+	ErrUnknownTemplate ErrorCode = "unknown_template"
+	// ErrTemplateNotFound is an alias for ErrUnknownTemplate kept for callers
+	// that use the issue-facing name. Both share the same wire error code.
+	ErrTemplateNotFound ErrorCode = ErrUnknownTemplate
 	ErrNotApproved      ErrorCode = "not_approved"
 	ErrInvalidTemplate  ErrorCode = "invalid_template"
 	ErrLevelNotAllowed  ErrorCode = "level_not_allowed"
@@ -89,9 +92,12 @@ var (
 // Render produces a public statement, or an *Error. On error the caller must
 // fall back to Facts(req) with no prose.
 func (r *Renderer) Render(req Request) (Statement, error) {
+	if req.TemplateID == "" {
+		return Statement{}, &Error{Code: ErrTemplateNotFound, Detail: "empty template id"}
+	}
 	t, ok := r.reg.templates[req.TemplateID]
 	if !ok {
-		return Statement{}, &Error{Code: ErrUnknownTemplate, Detail: req.TemplateID}
+		return Statement{}, &Error{Code: ErrTemplateNotFound, Detail: req.TemplateID}
 	}
 	if t.Status != StatusApproved {
 		return Statement{}, &Error{Code: ErrNotApproved, Detail: "template " + t.ID + " is " + string(t.Status)}
@@ -149,7 +155,10 @@ func (r *Renderer) Render(req Request) (Statement, error) {
 		"review_url":      r.cfg.ReviewURL,
 	}
 	for name, v := range req.Slots {
-		display[name] = v.display
+		// Slot constructors already reject markup, but escape again at render
+		// time so a forged Value can never inject HTML or a clickable markdown
+		// link into public prose (HQ2: no linkification or HTML injection).
+		display[name] = neutralizeSlotDisplay(v.display)
 	}
 	text, err := fill(t.Text, display)
 	if err != nil {
@@ -211,6 +220,25 @@ func fill(text string, values map[string]string) (string, error) {
 		return "", &Error{Code: ErrMissingSlot, Detail: missing}
 	}
 	return b.String(), nil
+}
+
+var slotDisplayReplacer = strings.NewReplacer(
+	"&", "&amp;",
+	"<", "&lt;",
+	">", "&gt;",
+	`"`, "&#34;",
+	"'", "&#39;",
+	"[", "&#91;",
+	"]", "&#93;",
+	"(", "&#40;",
+	")", "&#41;",
+)
+
+// neutralizeSlotDisplay HTML-escapes a slot value and breaks markdown link
+// syntax. Validated slot values never contain these characters, so legitimate
+// output is unchanged.
+func neutralizeSlotDisplay(s string) string {
+	return slotDisplayReplacer.Replace(s)
 }
 
 func sortedKeys[V any](m map[string]V) []string {
