@@ -1384,7 +1384,7 @@ func TestAPIRequestIDOnSuccessAndInLog(t *testing.T) {
 	if !strings.Contains(logged.String(), `"request_id":"`+id+`"`) {
 		t.Errorf("log line does not carry the response's request ID %s: %s", id, logged.String())
 	}
-	// A client cannot choose its ID.
+	// IDs outside the v1 format must be replaced.
 	req := httptest.NewRequest("GET", entityPath("account", gKey(1), "testnet"), nil)
 	req.Header.Set(requestIDHeader, "attacker-chosen")
 	rec = httptest.NewRecorder()
@@ -1449,14 +1449,22 @@ func TestAPIMaxBodySizeCap(t *testing.T) {
 	if rec := do(t, h, http.MethodPost, path, "application/json", atLimit); rec.Code != http.StatusOK {
 		t.Fatalf("batch at limit: %d %s", rec.Code, rec.Body)
 	}
-	for _, prefix := range []string{"", string(valid)} {
+	declared := strings.NewReader(strings.Repeat("x", MaxBodyBytes+1))
+	req := httptest.NewRequest(http.MethodPost, path, declared)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge || declared.Len() != MaxBodyBytes+1 {
+		t.Fatalf("declared oversized body: got %d with %d unread bytes", rec.Code, declared.Len())
+	}
+	for _, prefix := range []string{"", "!", string(valid)} {
 		body := strings.NewReader(prefix + strings.Repeat(" ", 2*MaxBodyBytes))
 		req := httptest.NewRequest(http.MethodPost, path, body)
 		req.ContentLength = -1 // Streaming requests cannot rely on a declared length.
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
-		if rec.Code != http.StatusRequestEntityTooLarge || !strings.Contains(rec.Body.String(), codeBodyTooLarge) {
+		if rec.Code != http.StatusRequestEntityTooLarge || errorCode(t, rec) != codeBodyTooLarge {
 			t.Errorf("prefix %q: got %d %s", prefix, rec.Code, rec.Body)
 		}
 		// MaxBytesReader probes one extra byte to distinguish overflow from EOF.
@@ -1503,4 +1511,101 @@ func TestAPIPanicRecovery(t *testing.T) {
 		}
 	}
 	t.Fatal("missing correlated internal panic stack")
+}
+
+func TestHealthAndReadinessEndpoints(t *testing.T) {
+	f := writeSnapshots(t, entity.Testnet, 1)
+	dbErr := errors.New("postgres://db.invalid/diagnostic-marker")
+	for _, tc := range []struct {
+		name    string
+		pingErr error
+		st      *fakeStore
+		dir     string
+		want    int
+	}{
+		{"ready", nil, f.st, f.dir, 200},
+		{"ping failed", dbErr, f.st, f.dir, 503},
+		{"query failed", nil, &fakeStore{err: dbErr}, f.dir, 503},
+		{"no snapshot", nil, &fakeStore{}, f.dir, 503},
+		{"missing file", nil, f.st, t.TempDir(), 503},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pings := 0
+			s, err := New(Config{Store: tc.st, Renderer: mustRenderer(t), SnapshotDir: tc.dir,
+				Ping: func(context.Context) error { pings++; return tc.pingErr }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := s.Handler()
+			live := do(t, h, "GET", "/healthz", "", nil)
+			if live.Code != http.StatusOK || pings != 0 || live.Body.Len() != 0 {
+				t.Fatalf("liveness: %d, %d pings, %q", live.Code, pings, live.Body)
+			}
+			rec := do(t, h, "GET", "/readyz", "", nil)
+			if rec.Code != tc.want || pings != 1 {
+				t.Fatalf("readiness: %d, %d pings", rec.Code, pings)
+			}
+			if tc.want == http.StatusOK {
+				if rec.Body.Len() != 0 {
+					t.Fatal("unexpected readiness details")
+				}
+				return
+			}
+			want, err := json.Marshal(errorBody{Error: errorDetail{Code: codeUnavailable, Message: errorCatalog[codeUnavailable], RequestID: rec.Header().Get(requestIDHeader)}})
+			if err != nil || !bytes.Equal(bytes.TrimSpace(rec.Body.Bytes()), want) {
+				t.Fatalf("unexpected readiness response: %s", rec.Body)
+			}
+		})
+	}
+}
+
+func TestCorrelationIDSanitization(t *testing.T) {
+	const valid = "0123456789abcdef"
+	for _, tc := range []struct {
+		name   string
+		values []string
+	}{
+		{"valid", []string{valid}},
+		{"missing", nil},
+		{"multiline", []string{"0123456\r\n9abcdef"}},
+		{"control", []string{"01234567\x009abcdef"}},
+		{"duplicate", []string{valid, valid}},
+		{"oversized", []string{valid + "0"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			s, err := New(Config{Store: &fakeStore{}, Renderer: mustRenderer(t), SnapshotDir: t.TempDir(), Log: slogTo(&logs)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var contextID string
+			s.mux.HandleFunc("/id", func(w http.ResponseWriter, r *http.Request) {
+				contextID = RequestID(r.Context())
+				writeError(w, http.StatusBadRequest, codeInvalidBody)
+			})
+			req := httptest.NewRequest("GET", "/id", nil)
+			for _, v := range tc.values {
+				req.Header.Add(requestIDHeader, v)
+			}
+			rec := httptest.NewRecorder()
+			s.Handler().ServeHTTP(rec, req)
+			id := rec.Header().Get(requestIDHeader)
+			if len(id) != 16 || strings.Trim(id, "0123456789abcdef") != "" || (id == valid) != (tc.name == "valid") {
+				t.Fatalf("unexpected ID %q", id)
+			}
+			var body errorBody
+			var entry struct {
+				RequestID string `json:"request_id"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(logs.Bytes(), &entry); err != nil {
+				t.Fatal(err)
+			}
+			if contextID != id || entry.RequestID != id || body.Error.RequestID != id {
+				t.Fatalf("header %q, context %q, log %q, body %q", id, contextID, entry.RequestID, body.Error.RequestID)
+			}
+		})
+	}
 }

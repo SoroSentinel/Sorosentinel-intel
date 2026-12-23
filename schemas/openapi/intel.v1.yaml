@@ -7,6 +7,21 @@ info:
     Reports, disputes, webhooks and scan callbacks are out of v1 scope.
 # TODO: servers, API-key security scheme, rate-limit headers.
 paths:
+  /healthz:
+    get:
+      operationId: getLiveness
+      responses:
+        '200':
+          description: The API process is running. No dependencies are queried.
+        default: { $ref: '#/components/responses/Error' }
+  /readyz:
+    get:
+      operationId: getReadiness
+      responses:
+        '200':
+          description: Database ping succeeded and a latest snapshot can be served for at least one network.
+        '503': { $ref: '#/components/responses/Error' }
+        default: { $ref: '#/components/responses/Error' }
   /v1/entities/{type}/{id}:
     get:
       operationId: getEntity
