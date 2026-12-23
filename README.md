@@ -131,11 +131,14 @@ For asset issuers. `toml-lint` fetches `https://<domain>/.well-known/stellar.tom
 
 ```bash
 go run ./cmd/toml-lint -domain example.org -network public -rpc https://<rpc-host>
+cat stellar.toml | go run ./cmd/toml-lint -
 ```
+
+The positional argument `-` reads the `stellar.toml` body from stdin instead of fetching it, with the same 100 KB cap. Response-header checks are reported as not performed; `-domain` is optional in this mode.
 
 | Flag | Meaning |
 |---|---|
-| `-domain` | The issuer domain to lint |
+| `-domain` | The issuer domain to lint (required unless reading from stdin with `-`) |
 | `-network` | `public` (default) or `testnet` |
 | `-rpc` | Stellar RPC endpoint (https only) for the `home_domain` cross-check; without it, that check is reported as not performed |
 | `-reference` | A file of reference domains, one per line, for the look-alike check; without it, that check is not performed |
@@ -144,6 +147,19 @@ go run ./cmd/toml-lint -domain example.org -network public -rpc https://<rpc-hos
 | `-json` | Print one JSON line instead of indented JSON |
 
 The output is structured JSON only: check ids and facts. No wording template exists yet for these observations, so the command prints no sentences. Exit codes follow the CLI's: 0 no issues, 1 findings, 2 usage or input, 3 partial (a check was not performed), 4 unanalyzable, 5 configuration.
+
+## API response caching
+
+JSON responses use `application/json; charset=utf-8` and
+`X-Content-Type-Options: nosniff`. Entity, allowance and error responses use
+`Cache-Control: no-store`. Published snapshots retain their existing cache
+lifetimes: 60 seconds for `latest`, and one year with `immutable` for a version.
+
+Both snapshot routes return an `ETag` derived from the checked snapshot bytes.
+Send it in `If-None-Match` on later GET requests; a matching validator returns
+`304 Not Modified` with an empty body and the same ETag and cache policy.
+Missing or rejected snapshot files still return an error before conditional
+request handling.
 
 ## Contract WASM for Scan's fuzzer
 

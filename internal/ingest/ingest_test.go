@@ -1,14 +1,17 @@
 package ingest_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -470,4 +473,152 @@ func TestIngestIdempotentReplay(t *testing.T) {
 	if got := last(t, cp); got != 103 {
 		t.Fatalf("checkpoint = %d, want 103", got)
 	}
+}
+
+// logLines parses a JSON slog buffer into one map per line.
+func logLines(t *testing.T, b *bytes.Buffer) []map[string]any {
+	t.Helper()
+	var out []map[string]any
+	for _, l := range strings.Split(strings.TrimSpace(b.String()), "\n") {
+		if l == "" {
+			continue
+		}
+		m := map[string]any{}
+		if err := json.Unmarshal([]byte(l), &m); err != nil {
+			t.Fatalf("log line %q: %v", l, err)
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+func newLoggedIngester(t *testing.T, src ingest.Source, cp ingest.Checkpoint, sink ingest.Sink, start uint32, logs *bytes.Buffer) *ingest.Ingester {
+	t.Helper()
+	in, err := ingest.New(ingest.Config{Network: entity.Testnet, StartLedger: start, PageSize: 3,
+		PollInterval: time.Millisecond, MaxRetries: 3, Logger: slog.New(slog.NewJSONHandler(logs, nil))}, src, cp, sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(in.Close)
+	return in
+}
+
+func TestIngestLagCalculation(t *testing.T) {
+	t.Run("head minus checkpoint, never negative", func(t *testing.T) {
+		for _, c := range []struct{ head, committed, want uint32 }{
+			{100, 100, 0}, // caught up: the zero-lag case
+			{100, 99, 1},
+			{100, 40, 60},
+			{100, 101, 0}, // a lagging node reports a head behind the checkpoint
+			{0, 0, 0},
+			{^uint32(0), 0, ^uint32(0)},
+		} {
+			if got := ingest.LedgerLag(c.head, c.committed); got != c.want {
+				t.Errorf("LedgerLag(%d, %d) = %d, want %d", c.head, c.committed, got, c.want)
+			}
+		}
+	})
+
+	t.Run("logged after every commit and reaches zero at the head", func(t *testing.T) {
+		f := newFake(xdrtest.Chain(100, 107, nil))
+		var logs bytes.Buffer
+		in := newLoggedIngester(t, f.client(t), ingest.NewMemoryCheckpoint(), &recordSink{}, 100, &logs)
+		if err := drain(in); err != nil {
+			t.Fatal(err)
+		}
+		lines := logLines(t, &logs)
+		if len(lines) != 8 {
+			t.Fatalf("%d lines for 8 ledgers: %s", len(lines), logs.String())
+		}
+		for i, m := range lines {
+			seq := 100 + i
+			wantLag := 107 - seq
+			if m["msg"] != "ledger lag" || m["network"] != "testnet" ||
+				int(m["ledger"].(float64)) != seq || int(m["head_ledger"].(float64)) != 107 || int(m["ledger_lag"].(float64)) != wantLag {
+				t.Errorf("line %d = %v, want ledger %d with ledger_lag %d", i, m, seq, wantLag)
+			}
+			if _, alert := m["alert"]; alert {
+				t.Errorf("line %d raised an alert at a lag of %d", i, wantLag)
+			}
+		}
+	})
+
+	t.Run("not logged when the checkpoint did not commit", func(t *testing.T) {
+		f := newFake(xdrtest.Chain(100, 103, nil))
+		var logs bytes.Buffer
+		sink := &recordSink{fail: true}
+		in := newLoggedIngester(t, f.client(t), ingest.NewMemoryCheckpoint(), sink, 100, &logs)
+		if err := drain(in); err == nil {
+			t.Fatal("a failing sink must stop ingestion")
+		}
+		if strings.TrimSpace(logs.String()) != "" {
+			t.Errorf("a lag line was written for a ledger that was never checkpointed: %s", logs.String())
+		}
+	})
+
+	t.Run("alert raised above the threshold, once per spacing", func(t *testing.T) {
+		const head = 100 + 2*ingest.LagAlertThreshold
+		src := &lagSource{head: head, ledgers: xdrtest.Chain(100, 205, nil)}
+		var logs bytes.Buffer
+		in := newLoggedIngester(t, src, ingest.NewMemoryCheckpoint(), &recordSink{}, 100, &logs)
+		if err := drain(in); err != nil {
+			t.Fatal(err)
+		}
+		var alerts []map[string]any
+		for _, m := range logLines(t, &logs) {
+			if m["alert"] == true {
+				alerts = append(alerts, m)
+			}
+		}
+		// 106 ledgers, 100..205: only 100 and 200 fall on the spacing.
+		if len(alerts) != 2 {
+			t.Fatalf("%d alert lines, want 2: %v", len(alerts), alerts)
+		}
+		for _, m := range alerts {
+			if m["alert_id"] != "LEDGER_LAG_HIGH" || m["msg"] != "ingest lag above threshold" ||
+				int(m["threshold"].(float64)) != int(ingest.LagAlertThreshold) {
+				t.Errorf("alert line = %v", m)
+			}
+		}
+	})
+
+	t.Run("a lag exactly at the threshold is not an alert", func(t *testing.T) {
+		src := &lagSource{head: 100 + ingest.LagAlertThreshold, ledgers: xdrtest.Chain(100, 100, nil)}
+		var logs bytes.Buffer
+		in := newLoggedIngester(t, src, ingest.NewMemoryCheckpoint(), &recordSink{}, 100, &logs)
+		if err := drain(in); err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range logLines(t, &logs) {
+			if m["alert"] == true {
+				t.Errorf("alert at a lag equal to the threshold: %v", m)
+			}
+		}
+	})
+}
+
+// lagSource serves a few real ledgers while reporting a head far ahead of them,
+// which is what a worker that has fallen behind sees.
+type lagSource struct {
+	head    uint32
+	ledgers []xdrtest.Ledger
+}
+
+func (s *lagSource) NetworkPassphrase(context.Context) (string, error) {
+	return ingest.TestnetPassphrase, nil
+}
+
+func (s *lagSource) Range(context.Context) (ingest.Range, error) {
+	return ingest.Range{Oldest: s.ledgers[0].Seq, Latest: s.head}, nil
+}
+
+func (s *lagSource) Ledgers(_ context.Context, start, limit uint32) ([]ingest.RawLedger, error) {
+	var out []ingest.RawLedger
+	for _, l := range s.ledgers {
+		if l.Seq >= start && uint32(len(out)) < limit {
+			h := xdrtest.Hash(l.Seq)
+			out = append(out, ingest.RawLedger{Sequence: l.Seq, Hash: hex.EncodeToString(h[:]), Meta: l.Bytes()})
+		}
+	}
+	return out, nil
 }

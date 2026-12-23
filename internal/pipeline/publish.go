@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"time"
 
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/entity"
@@ -79,7 +77,7 @@ func (p *Publisher) Publish(ctx context.Context, generatedAt time.Time) (snapsho
 	}
 	body = append(body, '\n')
 	name := VersionedName(p.Network, version)
-	if err := writeAtomic(p.Dir, name, body); err != nil {
+	if err := snapshot.WriteFileAtomic(p.Dir, name, body); err != nil {
 		return snapshot.Snapshot{}, err
 	}
 	if err := p.Store.RecordSnapshot(ctx, store.SnapshotRecord{
@@ -89,44 +87,8 @@ func (p *Publisher) Publish(ctx context.Context, generatedAt time.Time) (snapsho
 	}); err != nil {
 		return snapshot.Snapshot{}, fmt.Errorf("pipeline: record snapshot: %w", err)
 	}
-	if err := writeAtomic(p.Dir, LatestName(p.Network), body); err != nil {
+	if err := snapshot.WriteFileAtomic(p.Dir, LatestName(p.Network), body); err != nil {
 		return snapshot.Snapshot{}, err
 	}
 	return s, nil
-}
-
-// writeAtomic writes dir/name via a synced temporary file and a rename, so a
-// reader sees either the old file or the complete new one.
-func writeAtomic(dir, name string, body []byte) (err error) {
-	tmp, err := os.CreateTemp(dir, "."+name+".tmp-*")
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if err != nil {
-			tmp.Close()
-			os.Remove(tmp.Name())
-		}
-	}()
-	if _, err = tmp.Write(body); err != nil {
-		return err
-	}
-	if err = tmp.Chmod(0o644); err != nil {
-		return err
-	}
-	if err = tmp.Sync(); err != nil {
-		return err
-	}
-	if err = tmp.Close(); err != nil {
-		return err
-	}
-	if err = os.Rename(tmp.Name(), filepath.Join(dir, name)); err != nil {
-		return err
-	}
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return d.Sync()
 }

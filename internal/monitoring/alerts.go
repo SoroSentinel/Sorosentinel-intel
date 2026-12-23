@@ -39,8 +39,10 @@ const (
 	SnapshotSignFailed = "SNAPSHOT_SIGN_FAILED"
 	SnapshotFailed     = "SNAPSHOT_PUBLISH_FAILED"
 	SnapshotStale      = "SNAPSHOT_STALE"
+	SnapshotAgeHalfMax = "SNAPSHOT_AGE_HALF_MAX_AGE"
 	SnapshotRejected   = "SNAPSHOT_FILE_REJECTED"
 	IngestLag          = "INGEST_LAG"
+	LedgerLagHigh      = "LEDGER_LAG_HIGH"
 	ApiErrorRate       = "API_ERROR_RATE"
 	ApiPanic           = "API_PANIC"
 	ApiStopped         = "API_STOPPED"
@@ -153,6 +155,20 @@ func heartbeat(id, title, summary, action string, sev Severity, component, msg, 
 		Component: component, Msg: msg, Metric: metric, Window: window, Absent: true}
 }
 
+// ClientMaxAge is the snapshot age at which Guard clients stop trusting the last
+// verified snapshot and show the stale state. It mirrors Guard's
+// DEFAULT_MAX_AGE_SECONDS (packages/core/src/intel/snapshot.ts), which is 3600 s
+// and still carries TODO(verify): the product value is unconfirmed, and
+// BUILD_PLAN_SOLID.md proposes 900 s. Change both together.
+const ClientMaxAge = 3600 * time.Second
+
+// SnapshotAgeWindow is how long publishing may stop before the staleness alert
+// fires: half of the clients' max age (BUILD_PLAN_SOLID S1), so an operator has
+// the other half to act before any client goes stale.
+func SnapshotAgeWindow(maxAge time.Duration) string {
+	return fmt.Sprintf("%ds", int64((maxAge/2)/time.Second))
+}
+
 // Alerts is the taxonomy, page-worthy rules first. The order only affects the
 // generated files, so it is kept readable rather than alphabetical.
 var Alerts = []Alert{
@@ -203,11 +219,21 @@ var Alerts = []Alert{
 		"No snapshot has been published in twice the publish interval, so Guard clients are approaching their max-age refusal.",
 		"Confirm the worker is running and its publish loop is not logging failures.",
 		Page, "intel-worker", "snapshot published", "intel_snapshot_published", "600s"),
+	heartbeat(SnapshotAgeHalfMax,
+		"The newest snapshot is half way to the clients' max age",
+		"No snapshot has been published for half of the Guard clients' max age, so clients go stale if nothing publishes in the other half.",
+		"Get a snapshot published before the max age runs out: start with the worker and its publish failures.",
+		Page, "intel-worker", "snapshot published", "intel_snapshot_age_half_max_age", SnapshotAgeWindow(ClientMaxAge)),
 	heartbeat(IngestLag,
 		"Ingestion has made no progress",
 		"No ledger was processed for fifteen minutes without a halt being reported: the worker is stuck, not stopped.",
 		"Check the RPC endpoint and the source ledger range before restarting the worker.",
 		Page, "intel-worker", "ledger processed", "intel_ledger_processed", "900s"),
+	event(LedgerLagHigh, LedgerLagHigh,
+		"Intel ingestion is far behind the network",
+		"The checkpoint trails the newest ledger by more than 60,480 ledgers, about half of Stellar RPC's seven-day retention. Ingestion is running, but if it keeps falling behind it will hit a gap.",
+		"Compare ledger_lag with the previous alert: if it is shrinking the worker is catching up, if not, find out why ingestion is slower than the network before the history ages out.",
+		Ticket, "intel-worker", "ingest lag above threshold", "intel_ledger_lag_high", "600s", 1),
 	{
 		ID: UnclassifiedAlert, Coarse: true,
 		Title:    "An Intel alert has no rule",

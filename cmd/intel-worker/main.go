@@ -184,6 +184,7 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 	}
 	in, err := ingest.New(ingest.Config{
 		Network: cfg.network, StartLedger: cfg.startLedger, PageSize: cfg.pageSize, PollInterval: cfg.poll,
+		Logger: log.With("component", "ingest"),
 	}, src, store.NewCheckpoint(pool), pl)
 	if err != nil {
 		return err

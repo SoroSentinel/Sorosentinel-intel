@@ -53,6 +53,9 @@ type LookupResult struct {
 
 // LookupEntities returns one result per key, in order.
 func (s *Postgres) LookupEntities(ctx context.Context, keys []LookupKey) ([]LookupResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if len(keys) > MaxLookupKeys {
 		return nil, errors.New("store: too many lookup keys")
 	}

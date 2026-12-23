@@ -328,6 +328,40 @@
         "conditionAbsent": {
           "aggregations": [
             {
+              "alignmentPeriod": "1800s",
+              "crossSeriesReducer": "REDUCE_SUM",
+              "perSeriesAligner": "ALIGN_SUM"
+            }
+          ],
+          "duration": "1800s",
+          "filter": "metric.\"logging.googleapis.com/user/intel_snapshot_age_half_max_age\"",
+          "trigger": {
+            "count": 1
+          }
+        },
+        "displayName": "SNAPSHOT_AGE_HALF_MAX_AGE"
+      }
+    ],
+    "displayName": "intel: The newest snapshot is half way to the clients' max age",
+    "notificationChannels": [
+      "projects/PROJECT_ID/notificationChannels/CHANNEL_ID"
+    ],
+    "userLabels": {
+      "alert_id": "SNAPSHOT_AGE_HALF_MAX_AGE",
+      "component": "intel-worker",
+      "first_action": "Get a snapshot published before the max age runs out: start with the worker and its publish failures.",
+      "runbook": "docs/runbooks/oncall-alerts.md#snapshot-age-half-max-age",
+      "severity": "page",
+      "summary": "No snapshot has been published for half of the Guard clients' max age, so clients go stale if nothing publishes in the other half."
+    }
+  },
+  {
+    "combiner": "OR",
+    "conditions": [
+      {
+        "conditionAbsent": {
+          "aggregations": [
+            {
               "alignmentPeriod": "900s",
               "crossSeriesReducer": "REDUCE_SUM",
               "perSeriesAligner": "ALIGN_SUM"
@@ -353,6 +387,42 @@
       "runbook": "docs/runbooks/oncall-alerts.md#ingest-lag",
       "severity": "page",
       "summary": "No ledger was processed for fifteen minutes without a halt being reported: the worker is stuck, not stopped."
+    }
+  },
+  {
+    "combiner": "OR",
+    "conditions": [
+      {
+        "conditionThreshold": {
+          "aggregations": [
+            {
+              "alignmentPeriod": "600s",
+              "crossSeriesReducer": "REDUCE_SUM",
+              "perSeriesAligner": "ALIGN_SUM"
+            }
+          ],
+          "comparison": "COMPARISON_GT",
+          "duration": "0s",
+          "filter": "metric.\"logging.googleapis.com/user/intel_ledger_lag_high\"",
+          "thresholdValue": 0,
+          "trigger": {
+            "count": 1
+          }
+        },
+        "displayName": "LEDGER_LAG_HIGH"
+      }
+    ],
+    "displayName": "intel: Intel ingestion is far behind the network",
+    "notificationChannels": [
+      "projects/PROJECT_ID/notificationChannels/CHANNEL_ID"
+    ],
+    "userLabels": {
+      "alert_id": "LEDGER_LAG_HIGH",
+      "component": "intel-worker",
+      "first_action": "Compare ledger_lag with the previous alert: if it is shrinking the worker is catching up, if not, find out why ingestion is slower than the network before the history ages out.",
+      "runbook": "docs/runbooks/oncall-alerts.md#ledger-lag-high",
+      "severity": "ticket",
+      "summary": "The checkpoint trails the newest ledger by more than 60,480 ledgers, about half of Stellar RPC's seven-day retention. Ingestion is running, but if it keeps falling behind it will hit a gap."
     }
   },
   {
