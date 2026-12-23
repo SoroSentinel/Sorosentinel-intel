@@ -58,6 +58,8 @@ not look at:
 | `NC-SEP41-CONFORMANCE` | whether a SEP-41 contract conforms; `S-SEP41-DEVIATION` names a gap between its own spec and the baseline, which is not the same check |
 | `NC-SOURCE-CODE` | any source code; analysis is on deployed bytes only |
 | `NC-UPGRADE-AUTHORITY` | who can call an upgrade path, or whether one has been used |
+| `NC-SPEC-ABSENT` | the contract interface; listed only when the module has no `contractspecv0` section |
+| `NC-ENVMETA-ABSENT` | the claimed protocol version; listed only when the module has no `contractenvmetav0` section |
 
 ## Parsing limits
 
