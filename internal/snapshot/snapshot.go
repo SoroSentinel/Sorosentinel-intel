@@ -195,3 +195,22 @@ func Verify(s Snapshot, pub ed25519.PublicKey) error {
 	}
 	return nil
 }
+
+// VerifyWithPinnedKeys checks a snapshot's structure and signature against
+// a set of pinned public keys. The snapshot's KeyID must match one of the
+// pinned key IDs, and the signature must be valid for the corresponding key.
+// If the KeyID is not among the pinned keys, VerifyWithPinnedKeys returns
+// an "unknown key_id" error.
+func VerifyWithPinnedKeys(s Snapshot, pinnedKeys map[string]ed25519.PublicKey) error {
+	if len(pinnedKeys) == 0 {
+		return errors.New("snapshot: no pinned keys configured")
+	}
+	if !keyIDRe.MatchString(s.KeyID) {
+		return errors.New("snapshot: invalid key id")
+	}
+	pub, ok := pinnedKeys[s.KeyID]
+	if !ok {
+		return errors.New("snapshot: unknown key_id")
+	}
+	return Verify(s, pub)
+}

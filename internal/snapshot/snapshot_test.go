@@ -3,6 +3,7 @@ package snapshot
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -547,5 +548,91 @@ func TestSnapshotContainsNoPlaintextEntities(t *testing.T) {
 		if !entryRe.MatchString(e) {
 			t.Errorf("entry %d = %q, want 32 lowercase hex characters", i, e)
 		}
+	}
+}
+
+func TestSnapshotDualKeyRotation(t *testing.T) {
+	// Set up two signers with different key IDs
+	pubA, privA, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubB, privB, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	signerA, err := NewEd25519Signer("key-a", privA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signerB, err := NewEd25519Signer("key-b", privB)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)
+	input := Input{
+		Network:        entity.Public,
+		Version:        5,
+		GeneratedAt:    now,
+		RulesetVersion: "2026.12.3",
+	}
+
+	// Build snapshot with key A
+	snapA, err := Build(input, signerA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Build snapshot with key B
+	snapB, err := Build(input, signerB)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Configure verifier with both pinned keys
+	pinnedKeys := map[string]ed25519.PublicKey{
+		snapA.KeyID: pubA,
+		snapB.KeyID: pubB,
+	}
+
+	// Verify snapshot signed by key A should pass
+	if err := VerifyWithPinnedKeys(snapA, pinnedKeys); err != nil {
+		t.Fatalf("VerifyWithPinnedKeys accepted key A failed: %v", err)
+	}
+
+	// Verify snapshot signed by key B should pass
+	if err := VerifyWithPinnedKeys(snapB, pinnedKeys); err != nil {
+		t.Fatalf("VerifyWithPinnedKeys accepted key B failed: %v", err)
+	}
+
+	// Create a snapshot signed by an unpinned key C
+	_, privC, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signerC, err := NewEd25519Signer("key-c", privC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Build snapshot with key C (unpinned)
+	snapC, err := Build(input, signerC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Verify snapshot signed by key C should fail with unknown key_id
+	if err := VerifyWithPinnedKeys(snapC, pinnedKeys); err == nil {
+		t.Fatal("VerifyWithPinnedKeys should have rejected unpinned key C")
+	}
+
+	// Mismatched key_id + signature: create a snapshot with key A's ID but key B's signature
+	// We'll test this by modifying the snapshot's key_id and verifying it fails
+	mismatched := snapA
+	mismatched.KeyID = snapB.KeyID
+	// The signature is still key A's, so verifying with pinned keys (which includes key B) should fail
+	if err := VerifyWithPinnedKeys(mismatched, pinnedKeys); err != nil {
+		// Expected to fail - mismatched key_id + signature
+	} else {
+		t.Fatal("VerifyWithPinnedKeys should have rejected mismatched key_id + signature")
 	}
 }
