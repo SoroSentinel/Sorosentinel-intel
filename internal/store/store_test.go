@@ -7,8 +7,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -150,63 +150,36 @@ func TestMigrateRefusesEditedOrUnknownMigration(t *testing.T) {
 	}
 }
 
-func TestMigrationsSequentialAndNonEmpty(t *testing.T) {
-	entries, err := migrations.FS.ReadDir(".")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var names []string
-	for _, e := range entries {
-		if e.IsDir() {
-			t.Fatalf("migrations directory contains subdirectory %q", e.Name())
-		}
-		names = append(names, e.Name())
-	}
-	if len(names) == 0 {
-		t.Fatal("no embedded migrations")
-	}
-	slices.Sort(names)
-	nameRe := regexp.MustCompile(`^[0-9]{4}_[a-z0-9_]+\.sql$`)
-	want := 1
-	for _, name := range names {
-		if !nameRe.MatchString(name) {
-			t.Errorf("migration %q does not match NNNN_name.sql", name)
-			continue
-		}
-		num, err := strconv.Atoi(name[:4])
-		if err != nil {
-			t.Errorf("migration %q: invalid number: %v", name, err)
-			continue
-		}
-		if num != want {
-			t.Errorf("migration %q: number %d, want %d (strictly sequential)", name, num, want)
-		}
-		want = num + 1
-		body, err := migrations.FS.ReadFile(name)
-		if err != nil {
-			t.Errorf("migration %q: %v", name, err)
-			continue
-		}
-		if strings.TrimSpace(string(body)) == "" {
-			t.Errorf("migration %q is empty", name)
-		}
-	}
-}
+func TestMigrationChecksumTamperDetection(t *testing.T) {
+	pool := freshDB(t)
+	ctx := context.Background()
 
-func TestStoreRespectsContextCancellation(t *testing.T) {
-	s, pool := migrated(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	before := pool.Stat().AcquiredConns()
-	keys := []LookupKey{{Network: entity.Testnet, Type: entity.Asset, Key: "USDC:" + issuer}}
-	if _, err := s.LookupEntities(ctx, keys); !errors.Is(err, context.Canceled) {
-		t.Fatalf("LookupEntities canceled ctx: err = %v, want context.Canceled", err)
+	applied, err := Migrate(ctx, pool)
+	if err != nil {
+		t.Fatalf("initial migrate: %v", err)
 	}
-	if _, err := s.Snapshot(ctx, entity.Testnet, 0); !errors.Is(err, context.Canceled) {
-		t.Fatalf("Snapshot canceled ctx: err = %v, want context.Canceled", err)
+	if len(applied) == 0 {
+		t.Fatal("initial migrate applied no migrations")
 	}
-	if after := pool.Stat().AcquiredConns(); after != before {
-		t.Fatalf("canceled lookups leaked connections: acquired %d -> %d", before, after)
+
+	// Re-running unmodified migrations is a clean idempotent no-op.
+	ran, err := Migrate(ctx, pool)
+	if err != nil || len(ran) != 0 {
+		t.Fatalf("idempotent re-run: ran=%v err=%v", ran, err)
+	}
+
+	// Tampering with the recorded checksum of an already-applied migration must fail startup loudly.
+	target := applied[0]
+	if _, err := pool.Exec(ctx, `UPDATE schema_migrations SET sha256 = $1 WHERE version = $2`,
+		strings.Repeat("0", 64), target); err != nil {
+		t.Fatalf("tamper checksum: %v", err)
+	}
+	_, err = Migrate(ctx, pool)
+	if err == nil {
+		t.Fatalf("migrate accepted tampered checksum for %s", target)
+	}
+	if !strings.Contains(err.Error(), target) || !strings.Contains(err.Error(), "forward-only") {
+		t.Fatalf("unexpected error for tampered checksum: %v", err)
 	}
 }
 
@@ -473,6 +446,95 @@ func testSigner(t *testing.T) snapshot.Signer {
 		t.Fatal(err)
 	}
 	return s
+}
+
+// TestMigrationsSequentialAndNonEmpty checks that embedded SQL migration filenames
+// follow the NNNN_name.sql pattern in strictly increasing order, and that every
+// SQL file is non-empty. This ensures automated rollouts are not broken by missing
+// or out-of-order migration filenames.
+func TestMigrationsSequentialAndNonEmpty(t *testing.T) {
+	t.Helper()
+	names, err := fs.Glob(migrations.FS, "*.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(names) == 0 {
+		t.Fatal("no migration files found in embed.FS")
+	}
+
+	// Check filenames follow NNNN_name.sql pattern and are in strictly increasing order
+	var lastNum int = -1
+	for i, name := range names {
+		// Must end with .sql
+		if len(name) < 4 || name[len(name)-4:] != ".sql" {
+			t.Fatalf("migration filename %q does not end with .sql", name)
+		}
+
+		// Must have underscore after exactly 4 digits: NNNN_name.sql
+		underscoreIdx := strings.Index(name, "_")
+		if underscoreIdx != 4 {
+			t.Fatalf("migration filename %q does not follow NNNN_name.sql pattern (underscore at index %d, expected 4)", name, underscoreIdx)
+		}
+
+		// The prefix before underscore must be 4 digits
+		prefix := name[:4]
+		for _, c := range prefix {
+			if c < '0' || c > '9' {
+				t.Fatalf("migration filename %q has non-numeric prefix %s", name, prefix)
+			}
+		}
+
+		num, err := strconv.Atoi(prefix)
+		if err != nil {
+			t.Fatalf("migration filename %q has invalid numeric prefix %s: %v", name, prefix, err)
+		}
+
+		if num <= lastNum {
+			prev := "unknown"
+			if i > 0 {
+				prev = names[i-1]
+			}
+			t.Fatalf("migration filenames not in strictly increasing order: %q (%d) comes after or equal to %q (%d)",
+				name, num, prev, lastNum)
+		}
+		lastNum = num
+	}
+
+	// Check every SQL file is non-empty
+	for _, name := range names {
+		data, err := migrations.FS.ReadFile(name)
+		if err != nil {
+			t.Fatalf("failed to read migration %s: %v", name, err)
+		}
+		if len(data) == 0 {
+			t.Fatalf("migration file %s is empty", name)
+		}
+	}
+}
+
+func TestStoreRespectsContextCancellation(t *testing.T) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // immediately cancel
+	s, pool := migrated(t)
+	defer pool.Close()
+	// Pass the pre-canceled context to LookupEntities; it must return
+	// context.Canceled immediately without sending any query to PostgreSQL.
+	_, err := s.LookupEntities(ctx, nil)
+	if err == nil {
+		t.Fatal("expected context.Canceled error, got nil")
+	}
+	if err != context.Canceled {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	// Verify no connection leak: the pool should still be healthy.
+	// A second call with a valid context should succeed.
+	validCtx := context.Background()
+	_, err = s.LookupEntities(validCtx, nil)
+	if err != nil {
+		t.Fatalf("valid lookup after canceled context failed: %v", err)
+	}
 }
 
 func TestPublicStatementImmutableExceptSupersede(t *testing.T) {

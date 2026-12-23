@@ -2,15 +2,55 @@ package wording
 
 import (
 	"errors"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/signal"
+	root "github.com/SoroSentinel/Sorosentinel-intel/wording"
 )
 
 func testConfig() Config {
 	return Config{MethodologyURL: "https://sorosentinel.invalid/m", ReviewURL: "https://sorosentinel.invalid/r"}
+}
+
+// The standard attribution is the mandatory legal disclaimer. It must parse,
+// keep its required text and placeholders, and pass the blocklist lint.
+func TestStandardAttributionLoadsAndLints(t *testing.T) {
+	reg, err := LoadEmbedded()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, ok := reg.attributions["standard_v1"]
+	if !ok {
+		t.Fatal("standard_v1 attribution not loaded")
+	}
+	if a.ID != "standard_v1" {
+		t.Fatalf("id = %q", a.ID)
+	}
+	if strings.TrimSpace(a.Text) == "" {
+		t.Fatal("attribution text is empty")
+	}
+	if !strings.Contains(a.Text, "indicator, not a determination of intent or wrongdoing") {
+		t.Fatalf("disclaimer text missing: %q", a.Text)
+	}
+	if len(lintStatus(a.Status)) > 0 {
+		t.Fatalf("status = %q", a.Status)
+	}
+	for _, slot := range requiredAttributionSlots {
+		if !strings.Contains(a.Text, "{"+slot+"}") {
+			t.Errorf("missing required placeholder {%s}", slot)
+		}
+	}
+	if terms := reg.BlockedTerms(a.Text); len(terms) > 0 {
+		t.Fatalf("blocked terms in attribution: %v", terms)
+	}
+	for _, p := range reg.Lint() {
+		if p.Where == "attribution standard_v1" {
+			t.Fatalf("attribution lint problem: %v", p)
+		}
+	}
 }
 
 func TestEmbeddedRegistryLintsClean(t *testing.T) {
@@ -51,6 +91,38 @@ func TestEmbeddedDraftTemplateFailsClosed(t *testing.T) {
 	}
 	if f := Facts(req); f["known_issuer"] == "" || f["as_of"] != "2026-10-26T14:02:00Z" {
 		t.Fatalf("facts fallback incomplete: %v", f)
+	}
+}
+
+// Unknown, mistyped or empty template IDs must fail closed with the typed
+// ErrUnknownTemplate error: never an empty statement and never a panic.
+func TestRendererUnknownTemplateID(t *testing.T) {
+	reg, err := LoadEmbedded()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rnd, err := NewRenderer(reg, testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{
+		"",
+		"no.such.template",
+		"asset.lookalike",       // real ID missing the version suffix
+		"asset.lookalike.v2",    // real template, wrong version
+		"Asset.Lookalike.V1",    // real template, wrong case
+		"asset.lookalike.v1 ",   // real template, trailing space
+		"../asset.lookalike.v1", // traversal-looking input
+	} {
+		stmt, err := rnd.Render(Request{TemplateID: id})
+		var we *Error
+		if !errors.As(err, &we) || we.Code != ErrUnknownTemplate {
+			t.Errorf("%q: want ErrUnknownTemplate, got %v", id, err)
+			continue
+		}
+		if stmt.Text != "" || stmt.Attribution != "" {
+			t.Errorf("%q: prose returned on failure", id)
+		}
 	}
 }
 
@@ -171,5 +243,193 @@ func TestNewValueRejectsControlCharacters(t *testing.T) {
 		if _, err := NewValue(SlotDomain, s); err == nil {
 			t.Errorf("accepted %q", s)
 		}
+	}
+}
+
+// benchmarkApprovedRenderer returns a renderer whose copies of the embedded
+// templates are approved, so the benchmark exercises the full render path
+// (slot checks, filling and the blocklist scan) rather than failing closed.
+func benchmarkApprovedRenderer(b *testing.B) (*Renderer, Request) {
+	b.Helper()
+	base, err := LoadEmbedded()
+	if err != nil {
+		b.Fatal(err)
+	}
+	var bl Blocklist
+	if err := decodeFile(root.FS, "blocklist.yaml", &bl); err != nil {
+		b.Fatal(err)
+	}
+	tmpls := make([]Template, 0, len(base.templates))
+	for _, tmpl := range base.templates {
+		tmpl.Status = StatusApproved
+		tmpls = append(tmpls, tmpl)
+	}
+	attrs := make([]Attribution, 0, len(base.attributions))
+	for _, attr := range base.attributions {
+		attr.Status = StatusApproved
+		attrs = append(attrs, attr)
+	}
+	reg, err := NewRegistry(tmpls, attrs, bl)
+	if err != nil {
+		b.Fatal(err)
+	}
+	rnd, err := NewRenderer(reg, testConfig())
+	if err != nil {
+		b.Fatal(err)
+	}
+	asset, err := NewValue(SlotAssetKey, "USDC:GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB")
+	if err != nil {
+		b.Fatal(err)
+	}
+	issuer, err := NewValue(SlotAccount, "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF")
+	if err != nil {
+		b.Fatal(err)
+	}
+	req := Request{
+		TemplateID: "asset.lookalike.v1", Level: signal.Caution,
+		AsOf: time.Date(2026, 10, 26, 14, 2, 0, 0, time.UTC), Method: "D-ASSET-LOOKALIKE", RulesetVersion: "2026.10.1",
+		Slots: map[string]Value{"known_asset": asset, "known_issuer": issuer},
+	}
+	if _, err := rnd.Render(req); err != nil {
+		b.Fatalf("benchmark render failed: %v", err)
+	}
+	return rnd, req
+}
+
+func BenchmarkRenderTemplate(b *testing.B) {
+	rnd, req := benchmarkApprovedRenderer(b)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := rnd.Render(req); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkBlocklistLint(b *testing.B) {
+	reg, err := LoadEmbedded()
+	if err != nil {
+		b.Fatal(err)
+	}
+	if p := reg.Lint(); len(p) > 0 {
+		b.Fatalf("lint problems: %v", p)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if p := reg.Lint(); len(p) > 0 {
+			b.Fatalf("lint problems: %v", p)
+		}
+	}
+}
+
+func TestRendererNoHTMLOrLinkInjection(t *testing.T) {
+	allSlotTypes := []SlotType{
+		SlotTimestamp,
+		SlotAccount,
+		SlotAssetKey,
+		SlotContract,
+		SlotWasmHash,
+		SlotDomain,
+		SlotLedger,
+		SlotSignerKey,
+		SlotWeight,
+	}
+	payloads := []string{
+		"<script>alert(1)</script>",
+		"[click](https://evil.test)",
+		`<a href="https://evil.test">click</a>`,
+		"example.com/<script>alert(1)</script>",
+		"USDC:[click](https://evil.test)",
+		"<img src=x onerror=alert(1)>",
+	}
+
+	for _, typ := range allSlotTypes {
+		for _, payload := range payloads {
+			v, err := NewValue(typ, payload)
+			var we *Error
+			if !errors.As(err, &we) || we.Code != ErrInvalidSlotValue {
+				t.Errorf("NewValue(%q, %q): want ErrInvalidSlotValue, got value=%+v err=%v", typ, payload, v, err)
+			}
+		}
+	}
+
+	rawHTMLRe := regexp.MustCompile(`<[a-zA-Z/][^>]*>`)
+	markdownLinkRe := regexp.MustCompile(`\[[^\]]+\]\([^)]+\)`)
+
+	// Verify no embedded template or attribution contains raw HTML tags or clickable markdown links.
+	embedded, err := LoadEmbedded()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := embedded.Lint(); len(p) > 0 {
+		t.Fatalf("embedded registry lint problems: %v", p)
+	}
+	for id, tmpl := range embedded.templates {
+		if rawHTMLRe.MatchString(tmpl.Text) {
+			t.Errorf("template %q contains raw HTML: %q", id, tmpl.Text)
+		}
+		if markdownLinkRe.MatchString(tmpl.Text) {
+			t.Errorf("template %q contains markdown link: %q", id, tmpl.Text)
+		}
+	}
+	for id, attr := range embedded.attributions {
+		if rawHTMLRe.MatchString(attr.Text) {
+			t.Errorf("attribution %q contains raw HTML: %q", id, attr.Text)
+		}
+		if markdownLinkRe.MatchString(attr.Text) {
+			t.Errorf("attribution %q contains markdown link: %q", id, attr.Text)
+		}
+	}
+
+	// Verify an approved template renders clean prose with no HTML/markdown links and passes blocklist lint.
+	reg, err := NewRegistry(
+		[]Template{{
+			ID:           "domain.check.v1",
+			SignalLevels: []signal.Public{signal.Caution},
+			Text:         "Domain {domain} observed as of {as_of}.",
+			Slots:        map[string]SlotType{"domain": SlotDomain},
+			Attribution:  "a_v1",
+			Status:       StatusApproved,
+		}},
+		[]Attribution{{
+			ID:     "a_v1",
+			Status: StatusApproved,
+			Text:   "{method} {ruleset_version} {as_of}. This is an indicator, not a determination of intent or wrongdoing. {methodology_url} {review_url}",
+		}},
+		Blocklist{Terms: []string{"scam", "fraud", "malicious", "designed to"}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rnd, err := NewRenderer(reg, testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dom, err := NewValue(SlotDomain, "example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmt, err := rnd.Render(Request{
+		TemplateID:     "domain.check.v1",
+		Level:          signal.Caution,
+		AsOf:           time.Date(2026, 10, 26, 14, 2, 0, 0, time.UTC),
+		Method:         "D-HOME-DOMAIN",
+		RulesetVersion: "2026.10.1",
+		Slots:          map[string]Value{"domain": dom},
+	})
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+	rendered := stmt.Text + "\n" + stmt.Attribution
+	if rawHTMLRe.MatchString(rendered) {
+		t.Errorf("rendered statement contains raw HTML: %q", rendered)
+	}
+	if markdownLinkRe.MatchString(rendered) {
+		t.Errorf("rendered statement contains markdown link: %q", rendered)
+	}
+	if blocked := reg.BlockedTerms(rendered); len(blocked) > 0 {
+		t.Errorf("rendered statement failed blocklist lint: %v", blocked)
 	}
 }

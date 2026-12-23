@@ -3,13 +3,22 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"math"
+	"math/big"
 	"net/http"
+	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/stellar/go-stellar-sdk/xdr"
+
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/entity"
+	"github.com/SoroSentinel/Sorosentinel-intel/internal/ingest/xdrcompat"
+	"github.com/SoroSentinel/Sorosentinel-intel/internal/ingest/xdrcompat/xdrtest"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/store"
+	"github.com/SoroSentinel/Sorosentinel-intel/schemas"
 )
 
 func allowancesPath(account, query string) string {
@@ -119,6 +128,43 @@ func TestAllowancesMuxedOwnerNormalized(t *testing.T) {
 	}
 }
 
+func TestAllowancesMuxedAndInvalidAccount(t *testing.T) {
+	owner := gKey(9)
+	page := store.AllowancePage{
+		LatestLedger: 130, HasLatest: true,
+		CoveredFrom: 100, CoveredTo: 120, HasCoverage: true,
+		Entries: []store.AllowanceEntry{
+			{Token: cKey(5), Spender: gKey(2), Amount: "42", ExpirationLedger: 0, LastEventLedger: 110},
+		},
+	}
+	st := &fakeStore{allowance: map[string]store.AllowancePage{"public|" + owner: page}}
+
+	// A valid M... input returns the same allowances as its underlying G...
+	recM := do(t, newServer(t, st, "", nil), "GET", allowancesPath(mKey(t, owner, 42), "network=public"), "", nil)
+	recG := do(t, newServer(t, st, "", nil), "GET", allowancesPath(owner, "network=public"), "", nil)
+	if recM.Code != http.StatusOK || recG.Code != http.StatusOK {
+		t.Fatalf("status %d / %d: %s %s", recM.Code, recG.Code, recM.Body, recG.Body)
+	}
+	rawM := recM.Body.String() // capture before decode drains the buffer
+	muxed := decode[AllowancesResponse](t, recM)
+	direct := decode[AllowancesResponse](t, recG)
+	if muxed.Account != owner {
+		t.Errorf("account = %q, want the G... account %q", muxed.Account, owner)
+	}
+	if !reflect.DeepEqual(muxed.Allowances, direct.Allowances) {
+		t.Errorf("muxed allowances %+v differ from G... allowances %+v", muxed.Allowances, direct.Allowances)
+	}
+
+	// A malformed account is rejected with the structured 400 envelope.
+	rec := do(t, newServer(t, &fakeStore{}, "", nil), "GET", allowancesPath("GNOTAKEY", ""), "", nil)
+	if rec.Code != http.StatusBadRequest || errorCode(t, rec) != string(entity.ErrInvalidKey) {
+		t.Fatalf("invalid: status %d body %s", rec.Code, rec.Body)
+	}
+
+	// The successful response conforms to schemas/jsonschema/Allowances.json.
+	loadSchemas(t).check(t, "allowances (muxed)", "Allowances", []byte(rawM))
+}
+
 func TestAllowancesBadInput(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -159,9 +205,129 @@ func TestAllowancesStoreFailureIsNotClean(t *testing.T) {
 	}
 }
 
+func TestAllowancesAmountsAreExactStrings(t *testing.T) {
+	owner := gKey(9)
+	amounts := []string{"1", "42", "18446744073709551616", "999999999999999999999999999999999999999"}
+	var entries []store.AllowanceEntry
+	for i, amount := range amounts {
+		entries = append(entries, store.AllowanceEntry{
+			Token: cKey(byte(i + 1)), Spender: gKey(byte(i + 1)), Amount: amount, LastEventLedger: 100,
+		})
+	}
+	st := &fakeStore{allowance: map[string]store.AllowancePage{"public|" + owner: {
+		LatestLedger: 110, HasLatest: true, CoveredFrom: 100, CoveredTo: 105, HasCoverage: true, Entries: entries,
+	}}}
+	rec := do(t, newServer(t, st, "", nil), "GET", allowancesPath(owner, ""), "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	loadSchemas(t).check(t, "allowances", "Allowances", rec.Body.Bytes())
+
+	var body struct {
+		Allowances []map[string]json.RawMessage `json:"allowances"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body.Allowances) != len(amounts) {
+		t.Fatalf("allowances = %d, want %d", len(body.Allowances), len(amounts))
+	}
+	amountRE := regexp.MustCompile(`^[0-9]+$`)
+	for i, a := range body.Allowances {
+		raw := a["amount"]
+		if len(raw) == 0 || raw[0] != '"' {
+			t.Errorf("amount %d = %s, want a JSON string", i, raw)
+			continue
+		}
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			t.Errorf("amount %d = %s: %v", i, raw, err)
+			continue
+		}
+		if !amountRE.MatchString(s) {
+			t.Errorf("amount %d = %q, want ^[0-9]+$", i, s)
+		}
+	}
+
+	rawSchema, err := schemas.FS.ReadFile("jsonschema/Allowances.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var schema map[string]any
+	if err := json.Unmarshal(rawSchema, &schema); err != nil {
+		t.Fatal(err)
+	}
+	amountSchema := schema["properties"].(map[string]any)["allowances"].(map[string]any)["items"].(map[string]any)["properties"].(map[string]any)["amount"].(map[string]any)
+	if amountSchema["type"] != "string" {
+		t.Errorf("schema amount type = %v, want string", amountSchema["type"])
+	}
+	not, ok := amountSchema["not"].(map[string]any)
+	if !ok || not["type"] != "number" {
+		t.Errorf("schema amount must explicitly forbid numeric types: %v", amountSchema)
+	}
+	var doc any
+	if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	doc.(map[string]any)["allowances"].([]any)[0].(map[string]any)["amount"] = 42.0
+	if errs := loadSchemas(t).validate("Allowances", doc); len(errs) == 0 {
+		t.Error("schema accepted a numeric amount")
+	}
+}
+
 func TestAllowancesMethodNotAllowed(t *testing.T) {
 	rec := do(t, newServer(t, &fakeStore{}, "", nil), "POST", allowancesPath(gKey(9), ""), "", nil)
 	if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != http.MethodGet {
 		t.Fatalf("status %d allow %q", rec.Code, rec.Header().Get("Allow"))
+	}
+}
+
+// i128::MAX is what an "unlimited" approval looks like on Soroban. It does not fit
+// an int64 or a float64, so every hop has to carry it as an exact decimal string.
+const i128Max = "170141183460469231731687303715884105727"
+
+func TestAllowanceInt128MaxRoundTrip(t *testing.T) {
+	owner := gKey(9)
+
+	// Ingestion: an approve event for i128::MAX decodes to the exact decimal, and
+	// the same value one bit negative is not projected at all.
+	l := xdrtest.Ledger{Seq: 100, Prev: xdrtest.Hash(99), Events: [][]xdr.ContractEvent{{
+		xdrtest.Approve{Token: 5, Owner: xdrtest.AccountAddress(9), Spender: xdrtest.AccountAddress(3),
+			Amount: xdrtest.I128(math.MaxInt64, math.MaxUint64), Expiration: xdrtest.U32(500)}.Event(),
+		xdrtest.Approve{Token: 5, Owner: xdrtest.AccountAddress(9), Spender: xdrtest.AccountAddress(4),
+			Amount: xdrtest.I128(-1, math.MaxUint64), Expiration: xdrtest.U32(500)}.Event(),
+	}}}
+	decoded, err := xdrcompat.Decode(l.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(decoded.Facts.Approvals) != 1 || decoded.Facts.Approvals[0].Amount != i128Max {
+		t.Fatalf("approvals = %+v; want one with amount %s and the negative one dropped", decoded.Facts.Approvals, i128Max)
+	}
+
+	// Store and API: the projected row, held as a string, is served unchanged.
+	st := &fakeStore{allowance: map[string]store.AllowancePage{"public|" + owner: {
+		LatestLedger: 130, HasLatest: true, CoveredFrom: 100, CoveredTo: 120, HasCoverage: true,
+		Entries: []store.AllowanceEntry{
+			{Token: cKey(5), Spender: gKey(3), Amount: decoded.Facts.Approvals[0].Amount, ExpirationLedger: 500, LastEventLedger: 100},
+		},
+	}}}
+	rec := do(t, newServer(t, st, "", nil), "GET", allowancesPath(owner, ""), "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	if !strings.Contains(rec.Body.String(), `"amount":"`+i128Max+`"`) {
+		t.Errorf("the amount must be an exact JSON string: %s", rec.Body)
+	}
+	got := decode[AllowancesResponse](t, rec)
+	if len(got.Allowances) != 1 || got.Allowances[0].Amount != i128Max {
+		t.Fatalf("allowances = %+v", got.Allowances)
+	}
+	// Reading it back as a big integer proves nothing was rounded on the way.
+	if n, ok := new(big.Int).SetString(got.Allowances[0].Amount, 10); !ok || n.Cmp(new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 127), big.NewInt(1))) != 0 {
+		t.Errorf("amount %q is not 2^127-1", got.Allowances[0].Amount)
+	}
+	if got.Allowances[0].Expired {
+		t.Error("an allowance of i128::MAX that expires after covered_to must not be listed as expired")
 	}
 }
