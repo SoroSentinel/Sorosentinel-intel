@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stellar/go-stellar-sdk/xdr"
@@ -13,6 +14,17 @@ import (
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/ingest/xdrcompat"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/ingest/xdrcompat/xdrtest"
 )
+
+// entryXDR marshals the LedgerEntryData of a synthetic account whose
+// home_domain is domain (the field a SetOptions op writes).
+func entryXDR(t *testing.T, n byte, domain string) string {
+	t.Helper()
+	s, err := xdr.MarshalBase64(xdrtest.Account(n, domain).Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
 
 func TestHomeDomain(t *testing.T) {
 	acct := xdrtest.Address(7)
@@ -61,73 +73,79 @@ func TestHomeDomain(t *testing.T) {
 	}
 }
 
-// A home_domain is read from the ledger as it is now, so setting it, changing it
-// and clearing it each have to come back exactly: the clear is the one a naive
-// "empty means not found" reading gets wrong.
-func TestHomeDomainFollowsSetUpdateAndClear(t *testing.T) {
+// An account's home_domain changes over time through SetOptions operations:
+// set, updated to a new value, then cleared with an empty string. Each read
+// must report the ledger entry's current value exactly, including "" for a
+// cleared field on an account that still exists.
+func TestHomeDomainSetUpdateClear(t *testing.T) {
 	acct := xdrtest.Address(7)
 	key, err := xdrcompat.AccountKey(acct)
 	if err != nil {
 		t.Fatal(err)
 	}
-	current := ""
-	cl := serve(t, Config{}, func(w http.ResponseWriter, req request, _ map[string]any) {
-		s, err := xdr.MarshalBase64(xdrtest.Account(7, current).Data)
-		if err != nil {
-			t.Error(err)
+	steps := []struct {
+		domain     string // value currently in the account entry
+		wantDomain string
+		wantFound  bool
+	}{
+		{"issuer.example", "issuer.example", true},         // initial SetOptions set
+		{"new-issuer.example", "new-issuer.example", true}, // updated to a new domain
+		{"", "", true}, // cleared with ""
+	}
+	var call atomic.Int32
+	cl := serve(t, Config{}, func(w http.ResponseWriter, req request, raw map[string]any) {
+		p, _ := json.Marshal(raw["params"])
+		if req.Method != "getLedgerEntries" || string(p) != `{"keys":["`+key+`"],"xdrFormat":"base64"}` {
+			t.Errorf("request = %s %s", req.Method, p)
 		}
-		reply(w, req.ID, `{"entries":[{"key":"`+key+`","xdr":"`+s+`"}],"latestLedger":9}`)
+		i := int(call.Add(1)) - 1
+		if i >= len(steps) {
+			t.Error("extra getLedgerEntries call")
+			i = len(steps) - 1
+		}
+		reply(w, req.ID, `{"entries":[{"key":"`+key+`","xdr":"`+entryXDR(t, 7, steps[i].domain)+`","lastModifiedLedgerSeq":5}],"latestLedger":9}`)
 	})
-	for _, step := range []struct{ name, set string }{
-		{"set", "first.example"},
-		{"update", "second.example"},
-		{"clear", ""},
-		{"set again", "third.example"},
-	} {
-		current = step.set
+	for i, s := range steps {
 		d, found, err := cl.HomeDomain(context.Background(), acct)
-		if err != nil || !found || d != step.set {
-			t.Errorf("%s: got (%q, %v, %v), want (%q, true, nil)", step.name, d, found, err, step.set)
+		if err != nil || d != s.wantDomain || found != s.wantFound {
+			t.Errorf("step %d (%q): got (%q, %v, %v)", i, s.domain, d, found, err)
 		}
 	}
 }
 
-// The extractor hands back the value as the ledger holds it and says so: the
-// string is attacker-controlled. What keeps a control character out of the
-// system is that no such value can become an entity key, so check both halves.
-func TestHomeDomainControlCharactersNeverBecomeAKey(t *testing.T) {
+// The RPC layer returns the raw on-chain home_domain verbatim: sanitizing it
+// here would hide hostile input from detectors. The repository convention is
+// that consumers normalize with entity.NormalizeKey(entity.Domain, ...),
+// which rejects control characters (invalid_key) and non-ASCII bytes
+// (non_ascii) before any use (pipeline.go, homedomain.go).
+func TestHomeDomainUntrustedControlCharacters(t *testing.T) {
 	acct := xdrtest.Address(7)
 	key, err := xdrcompat.AccountKey(acct)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, hostile := range map[string]string{
-		"nul":          "evil\x00.example",
-		"newline":      "a.example\nb.example",
-		"carriage":     "a.example\r",
-		"escape":       "\x1b[31mred.example",
-		"bidi":         "a\u202eb.example",
-		"zero width":   "a\u200b.example",
-		"tab":          "a\t.example",
-		"delete":       "a\x7f.example",
-		"leading ctrl": "\x01example.org",
-	} {
-		t.Run(name, func(t *testing.T) {
-			cl := serve(t, Config{}, func(w http.ResponseWriter, req request, _ map[string]any) {
-				s, err := xdr.MarshalBase64(xdrtest.Account(7, hostile).Data)
-				if err != nil {
-					t.Error(err)
-				}
-				reply(w, req.ID, `{"entries":[{"key":"`+key+`","xdr":"`+s+`"}],"latestLedger":9}`)
-			})
-			d, found, err := cl.HomeDomain(context.Background(), acct)
-			if err != nil || !found || d != hostile {
-				t.Fatalf("got (%q, %v, %v); the raw value must come back unchanged", d, found, err)
-			}
-			if norm, err := entity.NormalizeKey(entity.Domain, d); err == nil {
-				t.Errorf("%q normalized to a key %q", d, norm)
-			}
+	raws := []string{
+		"exa\x07mple.com",   // ASCII BEL
+		"example.com\x00",   // NUL
+		"exa\nmple.com",     // newline
+		"ex ample.com",      // space
+		"example.com\u202e", // U+202E bidi override
+		"exámple.com",       // non-ASCII
+	}
+	for _, raw := range raws {
+		cl := serve(t, Config{}, func(w http.ResponseWriter, req request, _ map[string]any) {
+			reply(w, req.ID, `{"entries":[{"key":"`+key+`","xdr":"`+entryXDR(t, 7, raw)+`"}],"latestLedger":9}`)
 		})
+		d, found, err := cl.HomeDomain(context.Background(), acct)
+		if err != nil || !found || d != raw {
+			t.Errorf("%q: extraction got (%q, %v, %v), want the raw value", raw, d, found, err)
+			continue
+		}
+		var ee *entity.Error
+		if _, nerr := entity.NormalizeKey(entity.Domain, d); !errors.As(nerr, &ee) ||
+			(ee.Code != entity.ErrInvalidKey && ee.Code != entity.ErrNonASCII) {
+			t.Errorf("%q: NormalizeKey err = %v, want invalid_key or non_ascii", raw, nerr)
+		}
 	}
 }
 
