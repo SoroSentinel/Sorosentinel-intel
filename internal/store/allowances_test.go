@@ -219,3 +219,24 @@ func TestAllowanceProjectionRevokeAndExpiry(t *testing.T) {
 		t.Errorf("coverage = %d after rejected input, want 108", page.CoveredTo)
 	}
 }
+
+// i128::MAX has 39 digits and the column is unbounded NUMERIC, so the value must
+// come back digit for digit.
+func TestAllowanceInt128MaxIsStoredExactly(t *testing.T) {
+	s, _ := migrated(t)
+	ctx := context.Background()
+	const max = "170141183460469231731687303715884105727"
+	owner, spender, token := xdrtest.Address(1), xdrtest.Address(2), xdrtest.Contract(3)
+	if err := s.ProjectAllowances(ctx, entity.Public, 100, []Allowance{
+		{Owner: owner, Token: token, Spender: spender, Amount: max, ExpirationLedger: 900},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	page, err := s.Allowances(ctx, entity.Public, owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Entries) != 1 || page.Entries[0].Amount != max {
+		t.Fatalf("entries = %+v; want one with amount %s", page.Entries, max)
+	}
+}

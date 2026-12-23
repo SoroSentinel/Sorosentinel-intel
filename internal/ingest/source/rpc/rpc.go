@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -81,6 +82,24 @@ type Error struct {
 
 func (e *Error) Error() string { return fmt.Sprintf("rpc: server error %d", e.Code) }
 
+// ErrHorizonEndpoint is returned for a Horizon URL. SoroSentinel does not depend
+// on Horizon (AGENTS.md §3.10): live ingestion reads Stellar RPC, and a Horizon
+// endpoint would only fail later with an error that does not say why.
+var ErrHorizonEndpoint = errors.New("rpc: this is a Horizon endpoint; SoroSentinel reads Stellar RPC, not Horizon. Pass a Stellar RPC URL instead")
+
+// horizonHosts are the public Horizon services, matched against the host.
+var horizonHosts = []string{"horizon.stellar.org", "horizon-testnet.stellar.org"}
+
+func isHorizonHost(host string) bool {
+	host = strings.ToLower(host)
+	for _, h := range horizonHosts {
+		if strings.Contains(host, h) {
+			return true
+		}
+	}
+	return false
+}
+
 // Config for a Client.
 type Config struct {
 	URL          string // https only
@@ -105,6 +124,9 @@ func New(cfg Config) (*Client, error) {
 	u, err := url.Parse(cfg.URL)
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
 		return nil, errors.New("rpc: endpoint must be a plain https URL")
+	}
+	if isHorizonHost(u.Hostname()) {
+		return nil, ErrHorizonEndpoint
 	}
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = DefaultTimeout

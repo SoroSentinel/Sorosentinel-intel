@@ -2,7 +2,9 @@ package main
 
 import (
 	"encoding/hex"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -43,5 +45,40 @@ func TestRunNeverOverwritesAnOrphanKeyFile(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(keyPath); string(b) != "not ours" {
 		t.Fatal("existing key file was changed")
+	}
+}
+
+// TestHelperMain re-runs the tool's main in a child process so a test can see
+// its exit status.
+func TestHelperMain(t *testing.T) {
+	if os.Getenv("GEN_TEST_KEY_HELPER") != "1" {
+		return
+	}
+	for i, a := range os.Args {
+		if a == "--" {
+			os.Args = append([]string{"gen-test-key"}, os.Args[i+1:]...)
+			break
+		}
+	}
+	main()
+	os.Exit(0)
+}
+
+// gen-test-key writes a throwaway key to a directory and has no notion of a
+// network, so there is no flag that could aim it at the public one. The spelling
+// that would is a usage error: it exits non-zero at once and writes nothing.
+func TestMainRefusesANetworkFlag(t *testing.T) {
+	for _, network := range []string{"public", "mainnet", "testnet"} {
+		dir := t.TempDir()
+		cmd := exec.Command(os.Args[0], "-test.run=^TestHelperMain$", "--", "--network", network, "-dir", dir)
+		cmd.Env = append(os.Environ(), "GEN_TEST_KEY_HELPER=1")
+		out, err := cmd.CombinedOutput()
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() == 0 {
+			t.Errorf("--network %s: err %v, output %q; want a non-zero exit", network, err, out)
+		}
+		if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+			t.Errorf("--network %s still wrote %d files (%v)", network, len(entries), err)
+		}
 	}
 }

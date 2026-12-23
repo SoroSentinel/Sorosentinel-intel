@@ -97,7 +97,7 @@ Not built: per-domain rate limits and a network-segment egress allowlist at the 
 
 Three things a reviewer asked to see: ingestion, snapshot freshness, and key use. The first two have rules on `main`; the third is the weakest, and §6.3 says exactly how weak.
 
-`internal/monitoring/alerts.go` is the single table of alert definitions. `make gen-alerts` writes `deploy/monitoring/log-metrics.json` (14 metrics) and `deploy/monitoring/alert-policies.json` (13 policies) from it, and tests fail if the committed artifacts and the table disagree, if a rule keys on a log line nothing emits, or if code emits an id the table doesn't list. Rules read Cloud Logging on structured slog lines rather than a scrape endpoint — adding an endpoint would need an approval, a port and an auth story, and every failure mode here is already a log statement. Operator actions are one section per alert in `docs/runbooks/oncall-alerts.md`, and the generated policies link to those anchors.
+`internal/monitoring/alerts.go` is the single table of alert definitions. `make gen-alerts` writes `deploy/monitoring/log-metrics.json` (15 metrics) and `deploy/monitoring/alert-policies.json` (14 policies) from it, and tests fail if the committed artifacts and the table disagree, if a rule keys on a log line nothing emits, or if code emits an id the table doesn't list. Rules read Cloud Logging on structured slog lines rather than a scrape endpoint — adding an endpoint would need an approval, a port and an auth story, and every failure mode here is already a log statement. Operator actions are one section per alert in `docs/runbooks/oncall-alerts.md`, and the generated policies link to those anchors.
 
 ### 6.1 Ingestion
 
@@ -108,6 +108,7 @@ Three things a reviewer asked to see: ingestion, snapshot freshness, and key use
 | …because XDR is unknown or the protocol is newer than the pin | `XDR_UNSUPPORTED` (`unknown_xdr`, `unsupported_protocol`, `invalid_data`) | 1 / 300 s | page |
 | The single-writer lock went away | `WRITER_LOCK_LOST` | 1 / 300 s | page |
 | Progress stopped without a halt | `INGEST_LAG` | `ledger processed` absent for 900 s | page |
+| Checkpoint far behind the newest ledger | `LEDGER_LAG_HIGH` | lag above 60,480 ledgers (about half of RPC retention) | ticket |
 
 The design point worth stating to a reviewer: ingestion **halts with an alert** on anything it cannot decode. It never skips a ledger and never guesses a shape. The same invariant is what makes `XDR_UNSUPPORTED` the expected first signal on Protocol 30 day, and the P30 preflight runbook is the prepared response.
 
