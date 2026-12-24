@@ -4,6 +4,7 @@ All notable changes to this repository. Versions follow [Semantic Versioning](ht
 
 ## [Unreleased]
 
+- Security: Go 1.27.5 (was 1.27.1 in `go.mod`, 1.27.2 in the Docker images) and `github.com/klauspost/compress` v1.20.2 (was v1.18.7), clearing every `govulncheck` finding that reached our code.
 - Fixed: `ValidateDatabaseURL` judged the host written in the URL, but the driver connects to a `?host=` parameter or `PGHOST` when one is set, so a remote database could pass as local and be used without verified TLS. It now checks every host the driver will dial.
 - Fixed: `intel-worker` refuses a `-start-ledger` or `-page-size` over 32 bits instead of silently wrapping it.
 - The `stellar.toml` fetcher also refuses the local-use NAT64 range `64:ff9b:1::/48`.
