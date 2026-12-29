@@ -20,6 +20,16 @@ type PublishStore interface {
 	RecordSnapshot(ctx context.Context, r store.SnapshotRecord) error
 }
 
+// MaxDataLag is how old the newest ingested ledger may be when a snapshot is
+// signed. A snapshot carries the time it was signed, and Guard clients judge its
+// age by that, so what it says must be about as current. It leaves room for the
+// minute home-domain checks can hold ingestion up.
+const MaxDataLag = 5 * time.Minute
+
+// ErrNotCurrent means ingestion has not reached the present, so nothing was
+// published. It is normal while the worker starts or catches up.
+var ErrNotCurrent = errors.New("pipeline: ingested data is not current")
+
 // Publisher builds, signs and writes the network's snapshot. It must run
 // under the network's writer lock so versions are assigned by one process.
 type Publisher struct {
@@ -28,6 +38,9 @@ type Publisher struct {
 	RulesetVersion string
 	Signer         snapshot.Signer
 	Store          PublishStore
+	// IngestedThrough is the close time of the newest ledger in Store, zero when
+	// unknown (Pipeline.IngestedThrough).
+	IngestedThrough func() time.Time
 }
 
 // VersionedName is the file name of one snapshot version.
@@ -42,16 +55,26 @@ func LatestName(n entity.Network) string {
 
 // Publish writes the next snapshot version. generatedAt is passed in (the
 // worker's clock) and truncated to seconds, the precision of the signed field.
+// It returns ErrNotCurrent, and writes nothing, when the data is older than
+// MaxDataLag at that time: clients then see the last snapshot go stale.
 //
 // Order: the versioned file is written first, then the snapshot row is
 // recorded, then -latest is replaced. If recording fails, -latest still points
 // at the previous version and the orphaned file is overwritten by the next
 // attempt with the same version number.
 func (p *Publisher) Publish(ctx context.Context, generatedAt time.Time) (snapshot.Snapshot, error) {
-	if p.Dir == "" || p.Signer == nil || p.Store == nil {
-		return snapshot.Snapshot{}, errors.New("pipeline: publisher needs a directory, signer and store")
+	if p.Dir == "" || p.Signer == nil || p.Store == nil || p.IngestedThrough == nil {
+		return snapshot.Snapshot{}, errors.New("pipeline: publisher needs a directory, signer, store and the time data is ingested through")
 	}
 	generatedAt = generatedAt.UTC().Truncate(time.Second)
+	// Read before the store is, so the data is at least as new as this says.
+	closed := p.IngestedThrough()
+	if closed.IsZero() {
+		return snapshot.Snapshot{}, fmt.Errorf("%w: no ledger ingested yet", ErrNotCurrent)
+	}
+	if lag := generatedAt.Sub(closed); lag > MaxDataLag {
+		return snapshot.Snapshot{}, fmt.Errorf("%w: the newest ledger closed %v ago", ErrNotCurrent, lag.Round(time.Second))
+	}
 	flagged, err := p.Store.ListFlagged(ctx, p.Network)
 	if err != nil {
 		return snapshot.Snapshot{}, fmt.Errorf("pipeline: list flagged: %w", err)

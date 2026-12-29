@@ -45,6 +45,8 @@ func readSnapshot(t *testing.T, path string) snapshot.Snapshot {
 	return s
 }
 
+func closedAt(t time.Time) func() time.Time { return func() time.Time { return t } }
+
 func TestPublishWritesSignedVersionedAndLatest(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
@@ -53,9 +55,9 @@ func TestPublishWritesSignedVersionedAndLatest(t *testing.T) {
 	}
 	signer, pub := testSigner(t)
 	dir := t.TempDir()
-	p := &Publisher{Network: entity.Testnet, Dir: dir, RulesetVersion: verdict.V1.Version, Signer: signer, Store: h.st}
-
 	gen := time.Date(2026, 10, 28, 12, 5, 0, 999, time.UTC)
+	p := &Publisher{Network: entity.Testnet, Dir: dir, RulesetVersion: verdict.V1.Version, Signer: signer, Store: h.st, IngestedThrough: closedAt(gen)}
+
 	s, err := p.Publish(ctx, gen)
 	if err != nil {
 		t.Fatal(err)
@@ -93,7 +95,7 @@ func TestPublishWritesSignedVersionedAndLatest(t *testing.T) {
 
 func TestPublishEmptySnapshot(t *testing.T) {
 	signer, pub := testSigner(t)
-	p := &Publisher{Network: entity.Testnet, Dir: t.TempDir(), RulesetVersion: verdict.V1.Version, Signer: signer, Store: newMemStore()}
+	p := &Publisher{Network: entity.Testnet, Dir: t.TempDir(), RulesetVersion: verdict.V1.Version, Signer: signer, Store: newMemStore(), IngestedThrough: closedAt(t0)}
 	s, err := p.Publish(context.Background(), t0)
 	if err != nil {
 		t.Fatal(err)
@@ -110,7 +112,7 @@ func TestPublishZeroEntryVersionsIncrease(t *testing.T) {
 	signer, pub := testSigner(t)
 	dir := t.TempDir()
 	st := newMemStore()
-	p := &Publisher{Network: entity.Testnet, Dir: dir, RulesetVersion: verdict.V1.Version, Signer: signer, Store: st}
+	p := &Publisher{Network: entity.Testnet, Dir: dir, RulesetVersion: verdict.V1.Version, Signer: signer, Store: st, IngestedThrough: closedAt(t0)}
 	for want := uint64(1); want <= 3; want++ {
 		s, err := p.Publish(context.Background(), t0.Add(time.Duration(want)*time.Minute))
 		if err != nil {
@@ -143,7 +145,7 @@ func TestPublishRecordFailureKeepsLatest(t *testing.T) {
 	st := newMemStore()
 	signer, _ := testSigner(t)
 	dir := t.TempDir()
-	p := &Publisher{Network: entity.Testnet, Dir: dir, RulesetVersion: verdict.V1.Version, Signer: signer, Store: st}
+	p := &Publisher{Network: entity.Testnet, Dir: dir, RulesetVersion: verdict.V1.Version, Signer: signer, Store: st, IngestedThrough: closedAt(t0)}
 	if _, err := p.Publish(context.Background(), t0); err != nil {
 		t.Fatal(err)
 	}
@@ -156,12 +158,67 @@ func TestPublishRecordFailureKeepsLatest(t *testing.T) {
 	}
 }
 
+// A snapshot is signed with the current time, and Guard takes that for the age
+// of what it says. Data that stopped following the network must not get one.
+func TestPublishRefusesDataThatIsNotCurrent(t *testing.T) {
+	st := newMemStore()
+	signer, _ := testSigner(t)
+	dir := t.TempDir()
+	var closed time.Time
+	p := &Publisher{Network: entity.Testnet, Dir: dir, RulesetVersion: verdict.V1.Version, Signer: signer, Store: st,
+		IngestedThrough: func() time.Time { return closed }}
+	publish := func() error {
+		_, err := p.Publish(context.Background(), t0)
+		return err
+	}
+	for name, c := range map[string]time.Time{
+		"nothing ingested":  {},
+		"just over the lag": t0.Add(-MaxDataLag - time.Second),
+		"a day behind":      t0.Add(-24 * time.Hour),
+	} {
+		if closed = c; !errors.Is(publish(), ErrNotCurrent) {
+			t.Errorf("%s: published, want ErrNotCurrent", name)
+		}
+	}
+	if files, _ := os.ReadDir(dir); len(files) != 0 || len(st.snapshots) != 0 {
+		t.Fatalf("a refused snapshot left %d files and %d rows", len(files), len(st.snapshots))
+	}
+	for name, c := range map[string]time.Time{
+		"at the lag":               t0.Add(-MaxDataLag),
+		"current":                  t0.Add(-5 * time.Second),
+		"worker's clock is behind": t0.Add(time.Minute),
+	} {
+		if closed = c; publish() != nil {
+			t.Errorf("%s: refused", name)
+		}
+	}
+}
+
+func TestIngestedThroughFollowsCompletedLedgers(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	if got := h.p.IngestedThrough(); !got.IsZero() {
+		t.Errorf("before any ledger: %v", got)
+	}
+	first := ledgerAt(100, nil)
+	if err := h.p.Ledger(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	h.dom.err = errors.New("rpc down")
+	if err := h.p.Ledger(ctx, ledgerAt(101, usdc(lookIssuer))); err == nil {
+		t.Fatal("ledger 101 should fail")
+	}
+	if got := h.p.IngestedThrough(); got.Unix() != first.CloseTime {
+		t.Errorf("a failed ledger moved it to %v, want ledger 100's close time", got)
+	}
+}
+
 func TestPublishRejectsMissingConfig(t *testing.T) {
 	if _, err := (&Publisher{Network: entity.Testnet}).Publish(context.Background(), t0); err == nil {
 		t.Error("accepted a publisher without dir, signer and store")
 	}
 	signer, _ := testSigner(t)
-	p := &Publisher{Network: entity.Testnet, Dir: filepath.Join(t.TempDir(), "missing"), RulesetVersion: verdict.V1.Version, Signer: signer, Store: newMemStore()}
+	p := &Publisher{Network: entity.Testnet, Dir: filepath.Join(t.TempDir(), "missing"), RulesetVersion: verdict.V1.Version, Signer: signer, Store: newMemStore(), IngestedThrough: closedAt(t0)}
 	if _, err := p.Publish(context.Background(), t0); err == nil {
 		t.Error("wrote into a directory that does not exist")
 	}

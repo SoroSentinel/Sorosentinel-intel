@@ -24,6 +24,7 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/detectors"
@@ -120,6 +121,7 @@ type Pipeline struct {
 	lastGet time.Time
 	saved   time.Duration // time home-domain checks may take now; negative after an overrun
 	closed  int64         // close time of the previous ledger
+	through atomic.Int64  // close time of the newest completed ledger; read by the publisher
 	wait    func(ctx context.Context, d time.Duration) error
 }
 
@@ -189,6 +191,15 @@ type ledgerRun struct {
 type homeDomain struct {
 	name  string
 	found bool // false when the account does not exist
+}
+
+// IngestedThrough is when the newest ledger this process completed closed. It is
+// zero until there is one, and safe to call while Ledger runs.
+func (p *Pipeline) IngestedThrough() time.Time {
+	if t := p.through.Load(); t > 0 {
+		return time.Unix(t, 0).UTC()
+	}
+	return time.Time{}
 }
 
 // Ledger processes one ledger's facts. It is idempotent by (network,
@@ -262,6 +273,7 @@ func (p *Pipeline) Ledger(ctx context.Context, f ingest.LedgerFacts) error {
 		r.log.Info("ledger processed", "seq", f.Sequence, "evidence_appended", r.appended,
 			"entities_recomputed", len(r.touched), "verdicts_changed", changed)
 	}
+	p.through.Store(f.CloseTime)
 	return nil
 }
 

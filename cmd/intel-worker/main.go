@@ -197,7 +197,7 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 	defer in.Close()
 	pub := &pipeline.Publisher{
 		Network: cfg.network, Dir: cfg.snapshotDir, RulesetVersion: verdict.V1.Version,
-		Signer: signer, Store: st,
+		Signer: signer, Store: st, IngestedThrough: pl.IngestedThrough,
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
@@ -211,7 +211,7 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 	}()
 	go func() {
 		defer wg.Done()
-		errs <- publishLoop(ctx, pub, cfg.snapshotInterval, log.With("component", "snapshot"))
+		errs <- publishLoop(ctx, pub, cfg.snapshotInterval, min(cfg.snapshotInterval, notCurrentRetry), log.With("component", "snapshot"))
 	}()
 	log.Info("worker started", "snapshot_interval", cfg.snapshotInterval.String(), "ruleset_version", verdict.V1.Version)
 
@@ -237,17 +237,26 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 	return first
 }
 
-// publishLoop publishes once at start and then every interval. A failed
-// publish is logged and retried at the next tick; Guard's max-age check turns
-// a long outage into a visible "protection data stale" state.
-func publishLoop(ctx context.Context, pub *pipeline.Publisher, every time.Duration, log *slog.Logger) error {
-	t := time.NewTicker(every)
-	defer t.Stop()
+// notCurrentRetry is how soon publishing is tried again while ingestion has not
+// caught up, so a restarted worker does not wait a whole interval.
+const notCurrentRetry = 10 * time.Second
+
+// publishLoop publishes as soon as ingestion is current and then every interval.
+// A failed publish is logged and retried after the interval; Guard's max-age
+// check turns a long outage, of publishing or of ingestion, into a visible
+// "protection data stale" state.
+func publishLoop(ctx context.Context, pub *pipeline.Publisher, every, retry time.Duration, log *slog.Logger) error {
 	for {
+		wait := every
 		s, err := pub.Publish(ctx, time.Now())
 		switch {
 		case ctx.Err() != nil:
 			return ctx.Err()
+		case errors.Is(err, pipeline.ErrNotCurrent):
+			// Not a failure while the worker starts or catches up. If it lasts, the
+			// alerts on a missing "snapshot published" line fire.
+			log.Warn("snapshot not published", "err", err)
+			wait = retry
 		case err != nil:
 			// A signing failure means no snapshot exists at all, so it is its own
 			// alert rather than a retry: the guard-rail Guard clients depend on is
@@ -261,8 +270,10 @@ func publishLoop(ctx context.Context, pub *pipeline.Publisher, every time.Durati
 			log.Info("snapshot published", "correlation_id", fmt.Sprintf("%s-snapshot-%d", s.Network, s.Version),
 				"version", s.Version, "entries", len(s.Entries), "key_id", s.KeyID)
 		}
+		t := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			t.Stop()
 			return ctx.Err()
 		case <-t.C:
 		}

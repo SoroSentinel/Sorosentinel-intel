@@ -139,7 +139,7 @@ func runE2E(t *testing.T, trustlines [][3]any) (snapshot.Snapshot, *store.Postgr
 
 	signer, pub := testSigner(t)
 	dir := t.TempDir()
-	pub0 := &Publisher{Network: entity.Testnet, Dir: dir, RulesetVersion: verdict.V1.Version, Signer: signer, Store: st}
+	pub0 := &Publisher{Network: entity.Testnet, Dir: dir, RulesetVersion: verdict.V1.Version, Signer: signer, Store: st, IngestedThrough: pl.IngestedThrough}
 	if _, err := pub0.Publish(ctx, clk.t); err != nil {
 		t.Fatal(err)
 	}

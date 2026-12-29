@@ -126,7 +126,8 @@ func TestPostgresEndToEnd(t *testing.T) {
 	dir := t.TempDir()
 	pub, priv, _ := ed25519.GenerateKey(nil)
 	signer, _ := snapshot.NewEd25519Signer("intel-test-1", priv)
-	p := &pipeline.Publisher{Network: entity.Testnet, Dir: dir, RulesetVersion: verdict.V1.Version, Signer: signer, Store: st}
+	p := &pipeline.Publisher{Network: entity.Testnet, Dir: dir, RulesetVersion: verdict.V1.Version, Signer: signer, Store: st,
+		IngestedThrough: func() time.Time { return testNow }}
 	for i := range 2 {
 		if _, err := p.Publish(ctx, testNow.Add(time.Duration(i)*time.Minute)); err != nil {
 			t.Fatal(err)

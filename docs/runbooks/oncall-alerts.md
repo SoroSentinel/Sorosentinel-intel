@@ -364,6 +364,14 @@ gcloud logging read 'jsonPayload.msg="snapshot published"' \
   --format='table(timestamp, jsonPayload.network, jsonPayload.version, jsonPayload.entries)'
 ```
 
+If the worker logs `snapshot not published` instead, publishing works but
+ingestion is behind: the worker does not sign data whose newest ledger closed
+more than five minutes ago, because clients would take the new `generated_at`
+for the age of the data. Do not look for a way around it. Compare `ledger_lag`
+in two `ledger lag` lines a few minutes apart: if it shrinks, publishing resumes
+by itself; if not, treat it as an ingestion fault. A worker clock that runs
+ahead causes the same line, with a lag that matches the clock error.
+
 If the worker is healthy but quiet, check `-snapshot-interval`: an operator
 who raised the interval above 300 s has made this alert fire by configuration.
 Change the interval or the window, and say which in the ticket, so the next
