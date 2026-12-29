@@ -63,6 +63,10 @@ const (
 	MaxPayloadBytes = 64 << 10
 	// MaxPerVerdict bounds how many evidence rows one decision may consider.
 	MaxPerVerdict = 10_000
+	// MaxPerDetector is how many rows of one detector a decision is given: the
+	// newest ones. Every row of a detector supports the same level, so older
+	// ones cannot change a verdict (store.decisiveEvidence).
+	MaxPerDetector = 1_000
 
 	maxArtifactRefs   = 32
 	maxArtifactRefLen = 512

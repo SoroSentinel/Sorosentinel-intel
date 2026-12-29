@@ -175,9 +175,32 @@ func (s *Postgres) Evidence(ctx context.Context, entityID int64) ([]evidence.Evi
 		WHERE e.entity_id = $1 ORDER BY e.observed_at, e.id LIMIT $2`, entityID, evidence.MaxPerVerdict+1)
 }
 
-func queryEvidence(ctx context.Context, q interface {
+type querier interface {
 	Query(context.Context, string, ...any) (pgx.Rows, error)
-}, sql string, args ...any) ([]evidence.Evidence, error) {
+}
+
+// decisiveEvidence returns the rows a decision at asOf is made from: the newest
+// perDetector rows of each detector, active ones first, with human
+// confirmations counted apart from analyst notes.
+//
+// It decides exactly as all of the entity's rows would. A detector supports the
+// same level with every row, so only its newest active one matters, and only
+// the newest active confirmation does. The selection exists because anyone who
+// controls an issuer can add rows without end, and that must not end in an
+// entity whose verdict can no longer be computed.
+func decisiveEvidence(ctx context.Context, q querier, entityID int64, asOf time.Time, perDetector int) ([]evidence.Evidence, error) {
+	return queryEvidence(ctx, q, `
+		WITH ranked AS (
+			SELECT id, row_number() OVER (
+				PARTITION BY detector, confirmed_level IS NULL
+				ORDER BY (observed_at <= $2 AND (expires_at IS NULL OR expires_at > $2)) DESC, observed_at DESC, id DESC) AS n
+			FROM evidence WHERE entity_id = $1
+		)
+		SELECT `+evidenceCols+` FROM ranked r JOIN evidence e ON e.id = r.id JOIN source s ON s.id = e.source_id
+		WHERE r.n <= $3 ORDER BY e.observed_at, e.id`, entityID, asOf, perDetector)
+}
+
+func queryEvidence(ctx context.Context, q querier, sql string, args ...any) ([]evidence.Evidence, error) {
 	rows, err := q.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, err
@@ -233,8 +256,7 @@ func (s *Postgres) Recompute(ctx context.Context, entityID int64, asOf time.Time
 		if err := lockEntity(ctx, tx, entityID); err != nil {
 			return err
 		}
-		ev, err := queryEvidence(ctx, tx, `SELECT `+evidenceCols+` FROM evidence e JOIN source s ON s.id = e.source_id
-			WHERE e.entity_id = $1 ORDER BY e.observed_at, e.id LIMIT $2`, entityID, evidence.MaxPerVerdict+1)
+		ev, err := decisiveEvidence(ctx, tx, entityID, asOf, evidence.MaxPerDetector)
 		if err != nil {
 			return err
 		}
