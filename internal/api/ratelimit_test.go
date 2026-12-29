@@ -73,15 +73,45 @@ func TestLimiterCapsClientCount(t *testing.T) {
 			t.Fatalf("%s should be admitted", k)
 		}
 	}
-	if rl.allow("d") {
-		t.Fatal("a new client beyond the cap must be refused while every bucket is active")
+	for rl.allow("a") { // spends its burst, so it is now the client seen last
 	}
-	if !rl.allow("a") {
-		t.Fatal("an existing client keeps its bucket at the cap")
+	if !rl.allow("d") {
+		t.Fatal("a full table must not lock new clients out")
+	}
+	if _, ok := rl.clients["b"]; ok || len(rl.clients) != 3 {
+		t.Fatalf("%d buckets, b kept: %v; the client seen longest ago makes room", len(rl.clients), ok)
+	}
+	if rl.allow("a") {
+		t.Fatal("a client over its limit must stay there while others arrive")
 	}
 	now = now.Add(idleBucketTTL + time.Second)
-	if !rl.allow("d") {
-		t.Fatal("idle buckets are dropped to make room")
+	if !rl.allow("e") || len(rl.clients) != 1 {
+		t.Fatalf("%d buckets; idle ones are dropped even when there is room", len(rl.clients))
+	}
+}
+
+// Whoever holds a few IPv6 /48 blocks can fill the table with /64 networks. New
+// clients must still get in, and each must cost next to nothing: every request
+// passes through the limiter's one lock.
+func TestFullLimiterStaysOpenAndFast(t *testing.T) {
+	now := time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)
+	rl := newIPRateLimiter(DefaultRateLimit, DefaultBurstLimit, func() time.Time { return now })
+	for i := range MaxRateLimitClients {
+		rl.allow(fmt.Sprintf("2001:db8:%x:%x::/64", i>>16, i&0xffff))
+	}
+	const n = 20_000
+	began := time.Now()
+	for i := range n {
+		if !rl.allow(fmt.Sprintf("client-%d", i)) {
+			t.Fatalf("client %d was locked out by a full table", i)
+		}
+	}
+	// A scan of the table for each of them would take over 20 seconds.
+	if took := time.Since(began); took > 2*time.Second {
+		t.Errorf("%d new clients took %v", n, took)
+	}
+	if len(rl.clients) > MaxRateLimitClients {
+		t.Errorf("table grew to %d", len(rl.clients))
 	}
 }
 
@@ -156,8 +186,8 @@ func TestRateLimiterSpoofingAndMemoryBounds(t *testing.T) {
 		}
 	}
 	for i := range 1000 {
-		if rl.allow(fmt.Sprint("new-", i)) {
-			t.Fatal("cap exceeded")
+		if !rl.allow(fmt.Sprint("new-", i)) {
+			t.Fatal("locked out by a full table")
 		}
 		if len(rl.clients) > 3 {
 			t.Fatal("unbounded bucket growth")

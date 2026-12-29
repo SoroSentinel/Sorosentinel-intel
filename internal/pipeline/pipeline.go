@@ -7,7 +7,9 @@
 // Home-domain checks are limited to look-alike candidates on purpose: asset
 // creation is cheap, so checking every new asset would let anyone drive
 // unbounded stellar.toml fetches and fill the entity table (ARCHITECTURE §4.1
-// lazy creation).
+// lazy creation). Look-alike candidates are just as cheap to create, so the
+// checks also share a time allowance: one that does not fit is left for the
+// asset's next trustline, and the look-alike evidence flags the asset meanwhile.
 //
 // The detectors and the rule table never read the clock. The pipeline gets
 // time only from Config.Now, supplied by the worker, and passes it in as
@@ -22,6 +24,7 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/detectors"
@@ -49,13 +52,31 @@ const DefaultFetchInterval = 2 * time.Second
 // only costs one extra fetch per candidate).
 const maxChecked = 100_000
 
+// Home-domain checks wait for servers an attacker may control. They get one
+// part in checkShare of the time between ledgers and can save up at most
+// maxSaved of it, so ingestion always keeps up with the network.
+const (
+	checkShare = 2
+	maxSaved   = time.Minute
+)
+
+// maxRechecks is how many known assets one ledger's home_domain changes can put
+// up for a re-check. Real issuers have a handful of look-alike candidates.
+const maxRechecks = 1000
+
+// recheckAfter is how long a recorded home-domain mismatch stands before the
+// same asset gets another one, unless a human reviewed it in between. Without
+// it an issuer could add a row per asset with every ledger.
+const recheckAfter = 24 * time.Hour
+
 // Store is what the pipeline needs from internal/store.
 type Store interface {
 	EnsureSource(ctx context.Context, name string, kind evidence.SourceKind) (int16, error)
 	UpsertEntity(ctx context.Context, network entity.Network, typ entity.Type, key string, attrs json.RawMessage) (int64, error)
 	AppendEvidence(ctx context.Context, n evidence.New) (int64, error)
 	HasEvidence(ctx context.Context, q store.EvidenceQuery) (bool, error)
-	AssetsByIssuer(ctx context.Context, network entity.Network, issuer string) ([]string, error)
+	RecentEvidence(ctx context.Context, entityID int64, detector string, since time.Time) (bool, error)
+	AssetsOfIssuers(ctx context.Context, network entity.Network, issuers []string, limit int) ([]store.Asset, error)
 	Recompute(ctx context.Context, entityID int64, asOf time.Time, rs verdict.Ruleset) (verdict.Verdict, bool, error)
 	// ProjectAllowances applies one ledger's SEP-41 approve events and advances
 	// the projection's coverage. It is called for every ledger, with no rows
@@ -95,8 +116,12 @@ type Pipeline struct {
 	fetch   Fetcher
 	srcLook int16
 	srcHome int16
-	checked map[string]bool // CODE:ISSUER already home-domain checked
+	checked map[string]map[string]bool // issuer -> its assets already home-domain checked
+	nCheck  int                        // assets in checked
 	lastGet time.Time
+	saved   time.Duration // time home-domain checks may take now; negative after an overrun
+	closed  int64         // close time of the previous ledger
+	through atomic.Int64  // close time of the newest completed ledger; read by the publisher
 	wait    func(ctx context.Context, d time.Duration) error
 }
 
@@ -134,7 +159,7 @@ func New(ctx context.Context, cfg Config, st Store, domains Domains, fetch Fetch
 	}
 	return &Pipeline{
 		cfg: cfg, st: st, domains: domains, fetch: fetch,
-		srcLook: look, srcHome: home, checked: map[string]bool{}, wait: sleep,
+		srcLook: look, srcHome: home, checked: map[string]map[string]bool{}, saved: maxSaved, wait: sleep,
 	}, nil
 }
 
@@ -151,13 +176,30 @@ func sleep(ctx context.Context, d time.Duration) error {
 
 // ledgerRun is the state of one Ledger call.
 type ledgerRun struct {
-	f        ingest.LedgerFacts
-	log      *slog.Logger
-	domains  map[string]string // home_domain values written in this ledger
-	homeDone map[string]bool   // assets home-domain checked in this ledger
-	touched  map[int64]bool
-	latest   time.Time // latest observed_at stored in this ledger
-	appended int
+	f         ingest.LedgerFacts
+	log       *slog.Logger
+	started   time.Time
+	domains   map[string]homeDomain       // by issuer: written in this ledger or looked up during it
+	fetched   map[string]homedomain.Fetch // by domain: an issuer's assets share one stellar.toml
+	homeDone  map[string]bool             // assets home-domain checked in this ledger
+	touched   map[int64]bool
+	latest    time.Time // latest observed_at stored in this ledger
+	appended  int
+	postponed int // home-domain checks left for a later trustline
+}
+
+type homeDomain struct {
+	name  string
+	found bool // false when the account does not exist
+}
+
+// IngestedThrough is when the newest ledger this process completed closed. It is
+// zero until there is one, and safe to call while Ledger runs.
+func (p *Pipeline) IngestedThrough() time.Time {
+	if t := p.through.Load(); t > 0 {
+		return time.Unix(t, 0).UTC()
+	}
+	return time.Time{}
 }
 
 // Ledger processes one ledger's facts. It is idempotent by (network,
@@ -173,12 +215,18 @@ func (p *Pipeline) Ledger(ctx context.Context, f ingest.LedgerFacts) error {
 	r := &ledgerRun{
 		f:        f,
 		log:      p.cfg.Log.With("correlation_id", string(f.Network)+"-"+strconv.FormatUint(uint64(f.Sequence), 10)),
-		domains:  map[string]string{},
+		started:  p.cfg.Now(),
+		domains:  map[string]homeDomain{},
+		fetched:  map[string]homedomain.Fetch{},
 		homeDone: map[string]bool{},
 		touched:  map[int64]bool{},
 	}
+	p.earn(f.CloseTime)
+	defer func() { p.saved = max(p.saved-p.cfg.Now().Sub(r.started), -maxSaved) }()
 	for _, hd := range f.Facts.HomeDomains {
-		r.domains[hd.Account] = hd.Domain
+		r.domains[hd.Account] = homeDomain{name: hd.Domain, found: true}
+		p.nCheck -= len(p.checked[hd.Account])
+		delete(p.checked, hd.Account)
 	}
 	closeTime := time.Unix(f.CloseTime, 0).UTC()
 
@@ -187,25 +235,11 @@ func (p *Pipeline) Ledger(ctx context.Context, f ingest.LedgerFacts) error {
 			return err
 		}
 	}
-	// A changed home_domain re-checks the issuer's assets that already have
-	// evidence (ARCHITECTURE §17 EC17: re-verify on change).
-	for _, hd := range f.Facts.HomeDomains {
-		assets, err := p.st.AssetsByIssuer(ctx, f.Network, hd.Account)
-		if err != nil {
-			return fmt.Errorf("pipeline: assets by issuer: %w", err)
-		}
-		for _, key := range assets {
-			if r.homeDone[key] {
-				continue
-			}
-			id, err := p.st.UpsertEntity(ctx, f.Network, entity.Asset, key, nil)
-			if err != nil {
-				return err
-			}
-			if err := p.homeDomain(ctx, r, id, key, hd.Account); err != nil {
-				return err
-			}
-		}
+	if err := p.recheck(ctx, r); err != nil {
+		return err
+	}
+	if r.postponed > 0 {
+		r.log.Warn("home-domain checks postponed", "seq", f.Sequence, "assets", r.postponed)
 	}
 
 	// The allowance projection advances its coverage for every ledger, with
@@ -239,6 +273,56 @@ func (p *Pipeline) Ledger(ctx context.Context, f ingest.LedgerFacts) error {
 		r.log.Info("ledger processed", "seq", f.Sequence, "evidence_appended", r.appended,
 			"entities_recomputed", len(r.touched), "verdicts_changed", changed)
 	}
+	p.through.Store(f.CloseTime)
+	return nil
+}
+
+// earn credits home-domain checks with their share of the time the network took
+// to close this ledger.
+func (p *Pipeline) earn(closeTime int64) {
+	if p.closed > 0 && closeTime > p.closed {
+		gap := min(time.Duration(closeTime-p.closed), time.Hour/time.Second) * time.Second
+		p.saved = min(p.saved+gap/checkShare, maxSaved)
+	}
+	p.closed = closeTime
+}
+
+// hasTime reports whether this ledger may start another home-domain check.
+func (p *Pipeline) hasTime(r *ledgerRun) bool { return p.cfg.Now().Sub(r.started) < p.saved }
+
+// recheck puts the known assets of every issuer that changed its home_domain in
+// this ledger through the home-domain check again (ARCHITECTURE §17 EC17:
+// re-verify on change).
+func (p *Pipeline) recheck(ctx context.Context, r *ledgerRun) error {
+	changed := r.f.Facts.HomeDomains
+	if len(changed) == 0 {
+		return nil
+	}
+	if !p.hasTime(r) {
+		r.log.Warn("home-domain re-check postponed", "seq", r.f.Sequence, "issuers", len(changed))
+		return nil
+	}
+	issuers := make([]string, len(changed))
+	for i, hd := range changed {
+		issuers[i] = hd.Account
+	}
+	assets, err := p.st.AssetsOfIssuers(ctx, r.f.Network, issuers, maxRechecks+1)
+	if err != nil {
+		return fmt.Errorf("pipeline: assets of issuers: %w", err)
+	}
+	if len(assets) > maxRechecks {
+		assets = assets[:maxRechecks]
+		r.log.Warn("home-domain re-check covers only part of the assets", "seq", r.f.Sequence, "assets", maxRechecks)
+	}
+	for _, a := range assets {
+		if r.homeDone[a.Key] {
+			continue
+		}
+		_, issuer, _ := strings.Cut(a.Key, ":")
+		if err := p.homeDomain(ctx, r, a.EntityID, a.Key, issuer); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -263,56 +347,60 @@ func (p *Pipeline) asset(ctx context.Context, r *ledgerRun, key string, observed
 			return err
 		}
 	}
-	if p.checked[key] || r.homeDone[key] {
+	_, issuer, _ := strings.Cut(key, ":")
+	if p.checked[issuer][key] || r.homeDone[key] {
 		return nil
 	}
-	_, issuer, _ := strings.Cut(key, ":")
 	return p.homeDomain(ctx, r, id, key, issuer)
 }
 
-// homeDomain fetches the issuer's stellar.toml (rate-limited) and runs
-// D-HOMEDOMAIN-MISMATCH for one asset.
+// homeDomain runs D-HOMEDOMAIN-MISMATCH for one asset, if there is time and
+// none was recorded for it lately. An asset it returns for without a check is
+// not marked as checked, so its next trustline comes back here.
 func (p *Pipeline) homeDomain(ctx context.Context, r *ledgerRun, id int64, key, issuer string) error {
 	r.homeDone[key] = true
+	if !p.hasTime(r) {
+		r.postponed++
+		return nil
+	}
+	recent, err := p.st.RecentEvidence(ctx, id, homedomain.Code, p.cfg.Now().Add(-recheckAfter))
+	if err != nil {
+		return err
+	}
+	if recent {
+		same, err := p.st.HasEvidence(ctx, store.EvidenceQuery{EntityID: id, Detector: homedomain.Code, LedgerSeq: int64(r.f.Sequence)})
+		if same {
+			r.touched[id] = true // recorded by this ledger before a crash: it still needs its verdict
+		}
+		return err
+	}
+
 	domain, ok := r.domains[issuer]
 	if !ok {
-		d, found, err := p.domains.HomeDomain(ctx, issuer)
+		name, found, err := p.domains.HomeDomain(ctx, issuer)
 		if err != nil {
 			return fmt.Errorf("pipeline: home_domain lookup: %w", err)
 		}
-		if !found {
-			// Issuer merged away: nothing to compare. Not checked, not clean.
-			r.log.Info("home-domain not checked", "reason", "issuer_not_found")
-			p.markChecked(key)
-			return nil
-		}
-		domain = d
+		domain = homeDomain{name: name, found: found}
+		r.domains[issuer] = domain
 	}
-	if domain == "" {
+	if !domain.found {
+		// Issuer merged away: nothing to compare. Not checked, not clean.
+		r.log.Info("home-domain not checked", "reason", "issuer_not_found")
+		p.markChecked(issuer, key)
+		return nil
+	}
+	if domain.name == "" {
 		r.log.Info("home-domain not checked", "reason", "no_home_domain")
-		p.markChecked(key)
+		p.markChecked(issuer, key)
 		return nil
 	}
 
-	in := homedomain.Input{Network: r.f.Network, Asset: key, HomeDomain: domain}
-	if norm, err := entity.NormalizeKey(entity.Domain, domain); err == nil {
-		url, err := fetcher.StellarTOMLURL(norm)
-		if err != nil {
-			return fmt.Errorf("pipeline: %w", err)
-		}
-		if err := p.rateLimit(ctx); err != nil {
+	in := homedomain.Input{Network: r.f.Network, Asset: key, HomeDomain: domain.name}
+	if norm, err := entity.NormalizeKey(entity.Domain, domain.name); err == nil {
+		if in.Fetch, err = p.stellarTOML(ctx, r, norm); err != nil {
 			return err
 		}
-		res, ferr := p.fetch.Get(ctx, url)
-		if ctx.Err() != nil {
-			// Shutdown, not an observation about the domain.
-			return ctx.Err()
-		}
-		if ferr != nil {
-			r.log.Error("home-domain fetch failed", "detector", homedomain.Code, "domain", norm, "err", ferr)
-		}
-		in.Fetch = homedomain.Fetch{URL: url, FinalURL: res.FinalURL, Status: res.Status, Body: res.Body,
-			Err: ferr, FetchedAt: p.cfg.Now().UTC()}
 	}
 	in.AsOf = p.cfg.Now().UTC()
 	if !in.Fetch.FetchedAt.IsZero() && in.AsOf.Before(in.Fetch.FetchedAt) {
@@ -320,7 +408,7 @@ func (p *Pipeline) homeDomain(ctx context.Context, r *ledgerRun, id int64, key, 
 	}
 	res, err := homedomain.Detect(in)
 	if errors.Is(err, homedomain.ErrNoHomeDomain) {
-		p.markChecked(key)
+		p.markChecked(issuer, key)
 		return nil
 	}
 	if err != nil {
@@ -334,15 +422,49 @@ func (p *Pipeline) homeDomain(ctx context.Context, r *ledgerRun, id int64, key, 
 			return err
 		}
 	}
-	p.markChecked(key)
+	p.markChecked(issuer, key)
 	return nil
 }
 
-func (p *Pipeline) markChecked(key string) {
-	if len(p.checked) >= maxChecked {
-		clear(p.checked)
+// stellarTOML fetches a domain's stellar.toml, rate-limited and at most once in
+// a ledger.
+func (p *Pipeline) stellarTOML(ctx context.Context, r *ledgerRun, domain string) (homedomain.Fetch, error) {
+	if f, ok := r.fetched[domain]; ok {
+		return f, nil
 	}
-	p.checked[key] = true
+	url, err := fetcher.StellarTOMLURL(domain)
+	if err != nil {
+		return homedomain.Fetch{}, fmt.Errorf("pipeline: %w", err)
+	}
+	if err := p.rateLimit(ctx); err != nil {
+		return homedomain.Fetch{}, err
+	}
+	res, ferr := p.fetch.Get(ctx, url)
+	if ctx.Err() != nil {
+		// Shutdown, not an observation about the domain.
+		return homedomain.Fetch{}, ctx.Err()
+	}
+	if ferr != nil {
+		r.log.Error("home-domain fetch failed", "detector", homedomain.Code, "domain", domain, "err", ferr)
+	}
+	f := homedomain.Fetch{URL: url, FinalURL: res.FinalURL, Status: res.Status, Body: res.Body,
+		Err: ferr, FetchedAt: p.cfg.Now().UTC()}
+	r.fetched[domain] = f
+	return f, nil
+}
+
+func (p *Pipeline) markChecked(issuer, key string) {
+	if p.nCheck >= maxChecked {
+		clear(p.checked)
+		p.nCheck = 0
+	}
+	if p.checked[issuer] == nil {
+		p.checked[issuer] = map[string]bool{}
+	}
+	if !p.checked[issuer][key] {
+		p.checked[issuer][key] = true
+		p.nCheck++
+	}
 }
 
 func (p *Pipeline) rateLimit(ctx context.Context) error {

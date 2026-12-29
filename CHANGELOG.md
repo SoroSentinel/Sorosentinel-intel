@@ -4,6 +4,10 @@ All notable changes to this repository. Versions follow [Semantic Versioning](ht
 
 ## [Unreleased]
 
+- Fixed: a full rate-limit table no longer refuses every new client of the read API, nor scans all 100,000 entries for each of them. The client seen longest ago makes room.
+- Fixed: `intel-worker` no longer signs a snapshot with the current time while its data is old or empty. It publishes once the newest ingested ledger closed at most five minutes ago, tries again every 10 seconds until then, and logs `snapshot not published` meanwhile, so Guard clients see the last snapshot go stale instead of trusting old data.
+- Fixed: an issuer with more than 1,000 look-alike assets no longer stops the worker, and slow `home_domain` servers no longer hold up ingestion. An issuer's assets share one `stellar.toml` fetch per ledger, home-domain checks use at most half of the time between ledgers, and an asset gets at most one home-domain mismatch a day unless a human reviewed it in between. A check that does not fit runs at the asset's next trustline.
+- Fixed: an entity with more than 10,000 evidence rows no longer stops the worker. A verdict is decided from the newest 1,000 rows of each detector, which decide exactly as all rows would.
 - Security: Go 1.27.5 (was 1.27.1 in `go.mod`, 1.27.2 in the Docker images) and `github.com/klauspost/compress` v1.20.2 (was v1.18.7), clearing every `govulncheck` finding that reached our code.
 - Fixed: `ValidateDatabaseURL` judged the host written in the URL, but the driver connects to a `?host=` parameter or `PGHOST` when one is set, so a remote database could pass as local and be used without verified TLS. It now checks every host the driver will dial.
 - Fixed: `intel-worker` refuses a `-start-ledger` or `-page-size` over 32 bits instead of silently wrapping it.

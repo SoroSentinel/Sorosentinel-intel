@@ -1,6 +1,7 @@
 package api
 
 import (
+	"container/list"
 	"net"
 	"net/http"
 	"net/netip"
@@ -14,31 +15,31 @@ const (
 	DefaultRateLimit = 10.0
 	// DefaultBurstLimit is the default maximum burst capacity per client.
 	DefaultBurstLimit = 30
-	// MaxRateLimitClients bounds the limiter's memory. When it is full and no
-	// idle bucket can be dropped, new clients are refused (429) rather than
-	// letting an address-rotating client grow the map without limit.
+	// MaxRateLimitClients bounds the limiter's memory against a client that
+	// rotates addresses. When it is full, the client seen longest ago makes room:
+	// refusing new ones would let that client lock everybody else out.
 	MaxRateLimitClients = 100_000
 	// BatchEntitiesPerToken is how many batchGet entities one token pays for:
 	// a 100-entity batch costs 10 tokens, a single lookup 1.
 	BatchEntitiesPerToken = 10
 
 	idleBucketTTL = 10 * time.Minute
-	gcInterval    = 5 * time.Minute
 )
 
 type clientBucket struct {
+	key        string
 	tokens     float64
 	lastUpdate time.Time
 }
 
 type ipRateLimiter struct {
 	mu         sync.Mutex
-	clients    map[string]*clientBucket
+	clients    map[string]*list.Element // of *clientBucket
+	seen       *list.List               // the same buckets, the client seen last in front
 	rate       float64
 	burst      float64
 	maxClients int
 	now        func() time.Time
-	lastGC     time.Time
 }
 
 func newIPRateLimiter(rate float64, burst int, now func() time.Time) *ipRateLimiter {
@@ -46,12 +47,12 @@ func newIPRateLimiter(rate float64, burst int, now func() time.Time) *ipRateLimi
 		now = time.Now
 	}
 	return &ipRateLimiter{
-		clients:    make(map[string]*clientBucket),
+		clients:    make(map[string]*list.Element),
+		seen:       list.New(),
 		rate:       rate,
 		burst:      float64(burst),
 		maxClients: MaxRateLimitClients,
 		now:        now,
-		lastGC:     now(),
 	}
 }
 
@@ -70,21 +71,15 @@ func (rl *ipRateLimiter) allowN(key string, n float64) bool {
 	defer rl.mu.Unlock()
 
 	now := rl.now()
-	if now.Sub(rl.lastGC) > gcInterval {
-		rl.dropIdle(now)
+	e, ok := rl.clients[key]
+	if ok {
+		rl.seen.MoveToFront(e)
+	} else {
+		rl.makeRoom(now)
+		e = rl.seen.PushFront(&clientBucket{key: key, tokens: rl.burst, lastUpdate: now})
+		rl.clients[key] = e
 	}
-
-	b, ok := rl.clients[key]
-	if !ok {
-		if len(rl.clients) >= rl.maxClients {
-			rl.dropIdle(now)
-			if len(rl.clients) >= rl.maxClients {
-				return false
-			}
-		}
-		b = &clientBucket{tokens: rl.burst, lastUpdate: now}
-		rl.clients[key] = b
-	}
+	b := e.Value.(*clientBucket)
 
 	b.tokens += now.Sub(b.lastUpdate).Seconds() * rl.rate
 	b.lastUpdate = now
@@ -98,13 +93,18 @@ func (rl *ipRateLimiter) allowN(key string, n float64) bool {
 	return false
 }
 
-func (rl *ipRateLimiter) dropIdle(now time.Time) {
-	for k, v := range rl.clients {
-		if now.Sub(v.lastUpdate) > idleBucketTTL {
-			delete(rl.clients, k)
+// makeRoom drops the idle buckets and, if the table is still full, the bucket of
+// the client seen longest ago. They are all at the back of the list, so a new
+// client never costs a scan of the table.
+func (rl *ipRateLimiter) makeRoom(now time.Time) {
+	for e := rl.seen.Back(); e != nil; e = rl.seen.Back() {
+		b := e.Value.(*clientBucket)
+		if len(rl.clients) < rl.maxClients && now.Sub(b.lastUpdate) <= idleBucketTTL {
+			return
 		}
+		rl.seen.Remove(e)
+		delete(rl.clients, b.key)
 	}
-	rl.lastGC = now
 }
 
 // clientKey identifies the client a request is charged to.

@@ -238,7 +238,7 @@ func TestDomainLookupErrorFailsTheLedger(t *testing.T) {
 func TestFetchesAreRateLimited(t *testing.T) {
 	h := newHarness(t)
 	h.dom.domains[lookIssuer] = "example.org"
-	h.dom.domains[otherIssu] = "example.org"
+	h.dom.domains[otherIssu] = "example.net"
 	err := h.p.Ledger(context.Background(), facts(100, []xdrcompat.Asset{
 		{Code: "USDC", Issuer: lookIssuer}, {Code: "XLM", Issuer: otherIssu},
 	}))
