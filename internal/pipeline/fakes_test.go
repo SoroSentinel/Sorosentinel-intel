@@ -36,6 +36,7 @@ type memStore struct {
 	events    []verdict.Event
 	snapshots []store.SnapshotRecord
 	recordErr error
+	decided   int // Recompute calls
 	// SEP-41 allowance projection, keyed network|owner|token|spender.
 	allowances map[string]memAllowance
 	coverage   map[entity.Network]memCoverage
@@ -115,6 +116,7 @@ func (m *memStore) AppendEvidence(_ context.Context, n evidence.New) (int64, err
 		Evidence: evidence.Evidence{
 			ID: id, EntityID: n.EntityID, SourceKind: m.kindOf(n.SourceID), Detector: n.Detector,
 			Class: n.Class, Category: n.Category, ObservedAt: n.ObservedAt, ExpiresAt: n.ExpiresAt,
+			ConfirmedLevel: n.ConfirmedLevel, ConfirmedBy: n.ConfirmedBy,
 		},
 		payload: n.Payload, ledger: n.LedgerSeq,
 	})
@@ -144,17 +146,35 @@ func (m *memStore) HasEvidence(_ context.Context, q store.EvidenceQuery) (bool, 
 	return false, nil
 }
 
-func (m *memStore) AssetsByIssuer(_ context.Context, n entity.Network, issuer string) ([]string, error) {
+func (m *memStore) RecentEvidence(_ context.Context, id int64, detector string, since time.Time) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	var out []string
-	for id, e := range m.keys {
-		if m.nets[id] == n && e.Type == entity.Asset && strings.HasSuffix(e.Key, ":"+issuer) {
-			out = append(out, e.Key)
+	var reviewed time.Time
+	for _, r := range m.rows {
+		if r.EntityID == id && r.IsConfirmation() && r.ObservedAt.After(reviewed) {
+			reviewed = r.ObservedAt
 		}
 	}
-	sort.Strings(out)
-	return out, nil
+	for _, r := range m.rows {
+		if r.EntityID == id && r.Detector == detector && r.ObservedAt.After(since) && r.ObservedAt.After(reviewed) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (m *memStore) AssetsOfIssuers(_ context.Context, n entity.Network, issuers []string, limit int) ([]store.Asset, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []store.Asset
+	for id, e := range m.keys {
+		_, issuer, _ := strings.Cut(e.Key, ":")
+		if m.nets[id] == n && e.Type == entity.Asset && slices.Contains(issuers, issuer) {
+			out = append(out, store.Asset{EntityID: id, Key: e.Key})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
+	return out[:min(len(out), limit)], nil
 }
 
 func (m *memStore) evidenceFor(id int64) []evidence.Evidence {
@@ -170,6 +190,7 @@ func (m *memStore) evidenceFor(id int64) []evidence.Evidence {
 func (m *memStore) Recompute(_ context.Context, id int64, asOf time.Time, rs verdict.Ruleset) (verdict.Verdict, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.decided++
 	d, err := verdict.Decide(m.evidenceFor(id), asOf, rs)
 	if err != nil {
 		return verdict.Verdict{}, false, err

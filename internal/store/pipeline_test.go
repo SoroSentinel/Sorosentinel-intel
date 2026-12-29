@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/entity"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/evidence"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/ingest"
+	"github.com/SoroSentinel/Sorosentinel-intel/internal/signal"
 )
 
 func TestCheckpointAdvancesByOne(t *testing.T) {
@@ -75,7 +78,7 @@ func TestWriterLockIsExclusivePerNetwork(t *testing.T) {
 	again.Release(ctx)
 }
 
-func TestHasEvidenceAndAssetsByIssuer(t *testing.T) {
+func TestHasEvidenceAndAssetsOfIssuers(t *testing.T) {
 	f := setup(t)
 	ctx := context.Background()
 	payload := json.RawMessage(`{"a": 1, "b": [2]}`)
@@ -111,15 +114,86 @@ func TestHasEvidenceAndAssetsByIssuer(t *testing.T) {
 	if _, err := f.s.UpsertEntity(ctx, entity.Testnet, entity.Asset, "USDC:"+other, nil); err != nil {
 		t.Fatal(err)
 	}
-	keys, err := f.s.AssetsByIssuer(ctx, entity.Testnet, issuer)
-	if err != nil || len(keys) != 2 || keys[0] != "EURC:"+issuer || keys[1] != "USDC:"+issuer {
-		t.Errorf("AssetsByIssuer = %v, %v", keys, err)
+	keys := func(network entity.Network, limit int, issuers ...string) (out []string) {
+		t.Helper()
+		assets, err := f.s.AssetsOfIssuers(ctx, network, issuers, limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, a := range assets {
+			if id, err := f.s.UpsertEntity(ctx, network, entity.Asset, a.Key, nil); err != nil || id != a.EntityID {
+				t.Errorf("%s has id %d, AssetsOfIssuers says %d (%v)", a.Key, id, a.EntityID, err)
+			}
+			out = append(out, a.Key)
+		}
+		return out
 	}
-	if keys, _ := f.s.AssetsByIssuer(ctx, entity.Public, issuer); len(keys) != 0 {
-		t.Errorf("other network leaked: %v", keys)
+	if got := keys(entity.Testnet, 10, issuer); !slices.Equal(got, []string{"EURC:" + issuer, "USDC:" + issuer}) {
+		t.Errorf("AssetsOfIssuers = %v", got)
 	}
-	if _, err := f.s.AssetsByIssuer(ctx, entity.Testnet, "%"); err == nil {
+	// Listing an issuer twice (two changes in one ledger) does not double its assets.
+	if got := keys(entity.Testnet, 10, issuer, issuer); len(got) != 2 {
+		t.Errorf("repeated issuer: %v", got)
+	}
+	if got := keys(entity.Public, 10, issuer, other); len(got) != 0 {
+		t.Errorf("other network leaked: %v", got)
+	}
+	if got := keys(entity.Testnet, 10); len(got) != 0 {
+		t.Errorf("no issuers gave %v", got)
+	}
+	if _, err := f.s.AssetsOfIssuers(ctx, entity.Testnet, []string{"%"}, 10); err == nil {
 		t.Error("pattern issuer accepted")
+	}
+
+	// An issuer with thousands of assets is cut off, not an error, and does not
+	// crowd out an issuer that sorts after it.
+	if _, err := f.pool.Exec(ctx, `INSERT INTO entity (network, type, key)
+		SELECT 'testnet', 'asset', 'AAAA' || g || ':' || $1 FROM generate_series(1, 5000) g`, issuer); err != nil {
+		t.Fatal(err)
+	}
+	got := keys(entity.Testnet, 100, issuer, other)
+	if len(got) != 100 || !slices.Contains(got[:2], "USDC:"+other) {
+		t.Errorf("%d assets, starting with %v; want 100 with the other issuer's in front", len(got), got[:min(2, len(got))])
+	}
+}
+
+func TestRecentEvidence(t *testing.T) {
+	f := setup(t)
+	ctx := context.Background()
+	recent := func(detector string, since time.Time) bool {
+		t.Helper()
+		ok, err := f.s.RecentEvidence(ctx, f.asset, detector, since)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	f.lookalike(t, f.asset, at(5), nil)
+	if !recent(evidence.DetectorAssetLookalike, at(4)) || recent(evidence.DetectorAssetLookalike, at(5)) || recent(evidence.DetectorHomeDomain, at(0)) {
+		t.Error("RecentEvidence must match the detector and only rows after the given time")
+	}
+	curated := func(level signal.Internal, by string, when time.Time) {
+		if _, err := f.s.AppendEvidence(ctx, evidence.New{EntityID: f.asset, SourceID: f.curated, Detector: evidence.DetectorCurated,
+			Class: evidence.ClassHuman, Category: "analyst", Payload: json.RawMessage(`{"note": "x"}`), ObservedAt: when,
+			ConfirmedLevel: level, ConfirmedBy: by}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	curated(signal.Benign, "analyst-1", at(3)) // before the row
+	curated("", "", at(6))                     // a note decides nothing
+	if !recent(evidence.DetectorAssetLookalike, at(4)) {
+		t.Error("an older confirmation or a note must not hide the row")
+	}
+	curated(signal.Benign, "analyst-1", at(6))
+	if recent(evidence.DetectorAssetLookalike, at(4)) {
+		t.Error("a confirmation after the row must make room for a new one")
+	}
+	f.lookalike(t, f.asset, at(7), nil)
+	if !recent(evidence.DetectorAssetLookalike, at(4)) {
+		t.Error("a row after the confirmation counts again")
+	}
+	if _, err := f.s.RecentEvidence(ctx, 0, "", time.Time{}); err == nil {
+		t.Error("empty query accepted")
 	}
 }
 

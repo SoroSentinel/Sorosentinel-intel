@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -79,39 +78,56 @@ func (s *Postgres) EnsureEntity(ctx context.Context, network entity.Network, typ
 	return id, nil
 }
 
-// maxAssetsPerIssuer bounds AssetsByIssuer; entities exist only for assets
-// that already have evidence, so real issuers stay far below it.
-const maxAssetsPerIssuer = 1000
+// RecentEvidence reports whether detector recorded anything about the entity
+// after since that no human confirmation has followed.
+func (s *Postgres) RecentEvidence(ctx context.Context, entityID int64, detector string, since time.Time) (bool, error) {
+	if entityID <= 0 || detector == "" || since.IsZero() {
+		return false, errors.New("store: recent evidence needs entity, detector and time")
+	}
+	var ok bool
+	err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM evidence e
+		WHERE e.entity_id = $1 AND e.detector = $2 AND e.observed_at > $3
+		AND NOT EXISTS (SELECT 1 FROM evidence h
+			WHERE h.entity_id = $1 AND h.confirmed_level IS NOT NULL AND h.observed_at >= e.observed_at))`,
+		entityID, detector, dbTime(since)).Scan(&ok)
+	return ok, err
+}
 
-// AssetsByIssuer returns the keys (CODE:ISSUER) of asset entities on network
-// issued by issuer, sorted. Only assets that already have an entity row (lazy
-// creation) are returned.
-func (s *Postgres) AssetsByIssuer(ctx context.Context, network entity.Network, issuer string) ([]string, error) {
+// Asset is an asset entity: its row ID and its key (CODE:ISSUER).
+type Asset struct {
+	EntityID int64
+	Key      string
+}
+
+// AssetsOfIssuers returns up to limit asset entities on network issued by one of
+// issuers. Only assets that already have an entity row (lazy creation) are
+// returned. Every issuer's first asset comes before anyone's second, so an
+// issuer with very many assets cannot crowd out the others.
+//
+// It is one query for all issuers of a ledger because it reads every asset
+// entity of the network: there is no index on the issuer.
+func (s *Postgres) AssetsOfIssuers(ctx context.Context, network entity.Network, issuers []string, limit int) ([]Asset, error) {
 	if err := checkNetwork(network); err != nil {
 		return nil, err
 	}
-	if _, err := entity.NormalizeKey(entity.Account, issuer); err != nil {
-		return nil, err
+	if limit <= 0 {
+		return nil, errors.New("store: assets of issuers needs a limit")
 	}
-	rows, err := s.pool.Query(ctx, `SELECT key FROM entity
-		WHERE network = $1 AND type = 'asset' AND right(key, 57) = ':' || $2
-		ORDER BY key LIMIT $3`, string(network), issuer, maxAssetsPerIssuer+1)
-	if err != nil {
-		return nil, err
-	}
-	keys, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil {
-		return nil, err
-	}
-	if len(keys) > maxAssetsPerIssuer {
-		return nil, errors.New("store: too many assets for one issuer")
-	}
-	for _, k := range keys {
-		if !strings.HasSuffix(k, ":"+issuer) {
-			return nil, errors.New("store: asset key does not match issuer")
+	for _, i := range issuers {
+		if _, err := entity.NormalizeKey(entity.Account, i); err != nil {
+			return nil, err
 		}
 	}
-	return keys, nil
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, key FROM (
+			SELECT e.id, e.key, row_number() OVER (PARTITION BY i.issuer ORDER BY e.key) AS n
+			FROM entity e JOIN (SELECT DISTINCT unnest($2::text[]) AS issuer) i ON right(e.key, 57) = ':' || i.issuer
+			WHERE e.network = $1 AND e.type = 'asset'
+		) a ORDER BY n, key LIMIT $3`, string(network), issuers, limit)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[Asset])
 }
 
 // SnapshotRecord is one row of the snapshot table.

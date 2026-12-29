@@ -15,6 +15,7 @@ import (
 
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/detectors/assetlookalike"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/entity"
+	"github.com/SoroSentinel/Sorosentinel-intel/internal/evidence"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/ingest"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/ingest/xdrcompat/xdrtest"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/signal"
@@ -254,5 +255,64 @@ func TestPipelineSACLinkPropagation(t *testing.T) {
 	}
 	if keys[string(entity.Contract)+"|"+otherKey] {
 		t.Errorf("unlinked contract in flagged set: %v", flagged)
+	}
+}
+
+// One issuer with more look-alike assets than a ledger re-checks, an asset with
+// more evidence than a decision may consider, and a server that never answers:
+// the worker must follow the chain to its end, not stop on a ledger for good.
+func TestEndToEndFloodingIssuerCannotStopTheWorker(t *testing.T) {
+	pool := freshDB(t)
+	ctx := context.Background()
+	var ops []xdr.LedgerEntryChanges
+	for _, a := range lookalikes(maxRechecks+5, lookIssuer) {
+		ops = append(ops, xdr.LedgerEntryChanges{xdrtest.Created(xdrtest.Trustline(9, a.Code, 2))})
+	}
+	move := func(from, to string) []xdr.LedgerEntryChanges {
+		return []xdr.LedgerEntryChanges{{xdrtest.State(xdrtest.Account(2, from)), xdrtest.Updated(xdrtest.Account(2, to))}}
+	}
+	src := memSource{ledgers: xdrtest.Chain(200, 204, map[uint32][]xdr.LedgerEntryChanges{
+		201: ops, 202: move("", "a.example.org"), 203: move("a.example.org", "b.example.org"), 204: ops[:1]})}
+
+	st := store.New(pool)
+	ref, err := assetlookalike.NewReference(map[string][]string{"USDC": {refIssuer}, "XLM": {}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clk := &clock{t: time.Unix(1_790_000_000+204*5, 0).Add(time.Minute).UTC()}
+	fet := &fakeFetcher{err: context.DeadlineExceeded, onGet: func() { clk.t = clk.t.Add(10 * time.Second) }}
+	pl, err := New(ctx, Config{Network: entity.Testnet, Reference: ref, Ruleset: verdict.V1, Now: clk.Now},
+		st, &fakeDomains{domains: map[string]string{lookIssuer: ""}}, fet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pl.wait = func(_ context.Context, d time.Duration) error { clk.t = clk.t.Add(d); return nil }
+	in, err := ingest.New(ingest.Config{Network: entity.Testnet, StartLedger: 200, PageSize: 1}, src, store.NewCheckpoint(pool), pl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	for seq := 200; seq <= 204; seq++ {
+		if seq == 204 {
+			if _, err := pool.Exec(ctx, `INSERT INTO evidence (entity_id, source_id, detector, evidence_class, category, payload, observed_at, ledger_seq)
+				SELECT entity_id, source_id, detector, evidence_class, category, payload, observed_at, 1000000 + g
+				FROM evidence, generate_series(1, $1::int) g WHERE id = (SELECT min(id) FROM evidence)`, evidence.MaxPerVerdict+1); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if n, err := in.Step(ctx); err != nil || n != 1 {
+			t.Fatalf("ledger %d: %d done, %v", seq, n, err)
+		}
+	}
+	if len(fet.urls) != 1 {
+		t.Errorf("%d fetches, want 1: the second change comes within a day of the first", len(fet.urls))
+	}
+	var rows, flagged int
+	if err := pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM evidence WHERE detector = $1),
+		(SELECT count(*) FROM verdict WHERE level = 'suspicious')`, evidence.DetectorHomeDomain).Scan(&rows, &flagged); err != nil {
+		t.Fatal(err)
+	}
+	if rows != maxRechecks || flagged != maxRechecks+5 {
+		t.Errorf("%d home-domain rows, %d flagged assets; want %d and %d", rows, flagged, maxRechecks, maxRechecks+5)
 	}
 }
